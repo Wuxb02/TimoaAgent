@@ -1,0 +1,5 @@
+**
+!requirements.txt
+!kore_next/
+!kore_next/*.py
+kore_next/__pycache__

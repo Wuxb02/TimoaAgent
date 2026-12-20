@@ -1,0 +1,39 @@
+# 本地环境变量与密钥
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python 环境、缓存与覆盖率
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/backend/.testdeps/
+/backend/htmlcov/
+
+# TimoaAgent 本地数据与评测产物
+.koreagent-next/
+/backend/workspace/
+/backend/runs/
+/runs/
+
+# Node.js、Vite 与 Electron
+node_modules/
+/desktop/dist/
+/desktop/dist-electron/
+/desktop/coverage/
+*.tsbuildinfo
+
+# Swift Package Manager 与 Xcode 用户状态
+/native/macos-computer-helper/.build/
+/native/macos-computer-helper/.swiftpm/xcode/xcuserdata/
+
+# 本地日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
