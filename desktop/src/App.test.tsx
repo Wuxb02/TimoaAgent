@@ -9,12 +9,12 @@ const conversation={id:'a',title:'昨日对话',message_count:1}
 const approval={id:'p',conversation_id:'b',status:'pending',tool_name:'write_file',
   arguments:{path:'draft'},reason:'需要保存',created_at:new Date().toISOString()}
 
-function start(handler?:(method:string)=>unknown){
+function start(handler?:(method:string,params:unknown)=>unknown){
   const store=new Map<string,string>()
   vi.stubGlobal('localStorage',{getItem:(key:string)=>store.get(key),setItem:(key:string,value:string)=>store.set(key,value)})
   vi.spyOn(rpc,'connect').mockImplementation(()=>{})
-  const call=vi.spyOn(rpc,'call').mockImplementation(async(method)=>{
-    const result=handler?.(method)
+  const call=vi.spyOn(rpc,'call').mockImplementation(async(method,params)=>{
+    const result=handler?.(method,params)
     if(result!==undefined)return result
     switch(method){
       case 'model_settings.get':return {providers:[{provider:'openai',model:'test'}]}
@@ -25,6 +25,7 @@ function start(handler?:(method:string)=>unknown){
       case 'conversation.get':return {conversation,messages:[{role:'user',content:'旧消息'}]}
       case 'conversation.list':return {conversations:[conversation]}
       case 'memory.list':return {active:[{id:'m',title:'偏好',status:'active',summary:'中文',content:'使用中文',source_type:'run',source_ref:'r'}]}
+      case 'run.get':return {run:{id:'r',conversation_id:'a',status:'completed',user_message:'来源任务'}}
       case 'trace.get':return {trace:{run_id:'r',conversation_id:'a',status:'completed'},events:[],usage_summary:{}}
       case 'approval.list':return {approvals:[approval]}
       default:return {automations:[],runs:[],tasks:[],artifacts:[]}
@@ -82,7 +83,7 @@ it('UI-007/009/013/043 搜索进入会话，隔离审批和草稿，重新编辑
 it('UI-028 常用周期确认前不提交，确认后使用本地时区',async()=>{
   const call=start()
   click('提醒与日程')
-  fireEvent.click(screen.getByText('新建'))
+  fireEvent.click(screen.getByText('新建定时任务'))
   for(const [label,value] of [['标题','周报'],['任务','整理资料'],['类型','weekly']]){
     fireEvent.change(screen.getByLabelText(label),{target:{value}})
   }
@@ -148,6 +149,7 @@ it('UI-035/036 设置通知与本地记忆分组，页面切换后保留',async(
   click('设置')
   click('静默时段')
   expect(screen.getByLabelText('从')).toBeTruthy()
+  fireEvent.click(screen.getByText('扩展与知识'))
   fireEvent.click(screen.getByText('知识审核与实验'))
   await screen.findByText(/规则 · candidate/)
   await screen.findByText(/学习 · Spec/)
@@ -262,4 +264,118 @@ it('UI-011/026 过滤其他会话增量，历史消息最终落库后只显示�
   emit('agent_completed')
   await waitFor(()=>expect(document.querySelector('.live-message')).toBeNull())
   expect(screen.getAllByText('第一部分')).toHaveLength(1)
+})
+
+it('任务筛选同步详情，无匹配项时清除旧操作',async()=>{
+  start(method=>method==='run.list'?{runs:[
+    {id:'done',status:'completed',user_message:'完成的工作'},
+    {id:'active',status:'running',user_message:'运行中的工作'}
+  ]}:undefined)
+  click('我的任务')
+  await screen.findByRole('heading',{name:'完成的工作'})
+  fireEvent.click(screen.getByText('进行中',{selector:'button'}))
+  await screen.findByRole('heading',{name:'运行中的工作'})
+  fireEvent.click(screen.getByText('需处理'))
+  expect(screen.getByText('暂无任务详情')).toBeTruthy()
+  expect(screen.queryByRole('heading',{name:'运行中的工作'})).toBeNull()
+})
+
+it('审批历史不提供授权操作',async()=>{
+  start((method,params)=>{
+    if(method==='approval.list'&&!(params as {status?:string}).status){
+      return {approvals:[approval,{...approval,id:'old',status:'approved',reason:'已处理记录'}]}
+    }
+  })
+  click('审批')
+  await screen.findByText('需要保存')
+  fireEvent.click(screen.getByText('审批历史'))
+  await screen.findByText('已处理记录')
+  expect(screen.queryByLabelText('允许范围')).toBeNull()
+})
+
+it('设置分类切换保留模型草稿，切换本身不保存',async()=>{
+  const call=start()
+  click('设置')
+  fireEvent.click(screen.getByText('模型与服务'))
+  const model=await screen.findByDisplayValue('test')
+  fireEvent.change(model,{target:{value:'draft-model'}})
+  fireEvent.click(screen.getByText('偏好与授权'))
+  expect(model.closest('[hidden]')).toBeTruthy()
+  fireEvent.click(screen.getByText('模型与服务'))
+  expect(screen.getByDisplayValue('draft-model').closest('[hidden]')).toBeNull()
+  expect(call.mock.calls.some(([method])=>method==='model_settings.update')).toBe(false)
+})
+
+it('快捷开头保留已有草稿，重复点击同一项不会重复添加',()=>{
+  start()
+  type('整理文件')
+  const starter=screen.getByText('安排今天')
+  fireEvent.click(starter)
+  const draft=input().value
+  expect(draft).toMatch(/^帮我.*整理文件$/)
+  fireEvent.click(starter)
+  expect(input().value).toBe(draft)
+  expect(document.activeElement).toBe(input())
+})
+
+it('最近对话中的空白新对话复用首页，保留独立草稿和发送目标',async()=>{
+  let sent=false
+  const blank={id:'blank',title:'新对话',message_count:0}
+  const call=start(method=>{
+    if(method==='conversation.list')return {conversations:[blank]}
+    if(method==='conversation.send'){sent=true;return {}}
+    if(method==='conversation.get')return {conversation:blank,messages:sent?[{role:'user',content:'周报'}]:[]}
+  })
+  type('首页草稿')
+  const recent=await screen.findByText('新对话',{selector:'.conversation-row span'})
+  fireEvent.click(recent)
+  await screen.findByText('安排今天')
+  expect(document.querySelector('.home-messages .today')).toBeTruthy()
+  expect(input().value).toBe('')
+  type('周报')
+  fireEvent.click(screen.getByText('准备回复'))
+  const draft=input().value
+  expect(draft).toMatch(/^帮我.*周报$/)
+  click('新对话')
+  expect(input().value).toBe('首页草稿')
+  fireEvent.click(recent)
+  expect(input().value).toBe(draft)
+  expect(screen.queryByLabelText('重命名会话')).toBeNull()
+  expect(screen.queryByLabelText('删除会话')).toBeNull()
+  fireEvent.click(screen.getByText('发送'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('conversation.send',{conversation_id:'blank',content:draft,mode:'normal'}))
+  expect(call.mock.calls.some(([method])=>method==='conversation.create')).toBe(false)
+  await screen.findByLabelText('重命名会话')
+  expect(screen.getByLabelText('删除会话')).toBeTruthy()
+})
+
+it('电脑控制关闭时，两个权限按钮仍分别打开 macOS 设置',async()=>{
+  const openExternal=vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('koreNext',{openExternal})
+  const call=start(method=>method==='computer.status'
+    ?{platform:'darwin',enabled:false,available:false}:undefined)
+  click('电脑')
+  const prefix='x-apple.systempreferences:com.apple.preference.security?'
+  for(const [label,pane] of [['辅助功能','Privacy_Accessibility'],['屏幕录制','Privacy_ScreenCapture']]){
+    const button=await screen.findByText('打开'+label+'设置') as HTMLButtonElement
+    await waitFor(()=>expect(button.disabled).toBe(false))
+    fireEvent.click(button)
+    await waitFor(()=>expect(openExternal).toHaveBeenLastCalledWith(prefix+pane))
+  }
+  expect(call.mock.calls.some(([method])=>method==='computer.request_permission')).toBe(false)
+})
+
+it('切换快捷开头只保留最后一项，按选中的计划模式发送',async()=>{
+  const call=start()
+  type('整理文件')
+  for(const label of ['安排今天','准备回复','拆解目标','计划模式']){
+    fireEvent.click(screen.getByText(label))
+  }
+  const content=input().value
+  expect(content).toMatch(/^请把这个目标.*：整理文件$/)
+  expect(content).not.toMatch(/对方的原话|我的待办/)
+  fireEvent.keyDown(input(),{key:'Enter'})
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('conversation.send',{
+    conversation_id:'new',mode:'plan',content
+  }))
 })

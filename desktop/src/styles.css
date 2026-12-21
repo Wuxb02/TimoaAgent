@@ -48,7 +48,7 @@ button:focus-visible,.button:focus-visible,input:focus-visible,textarea:focus-vi
 .history-search::placeholder,.conversation-scroll>p{color:#b4c1d4}
 .first-chat{margin:auto;width:min(660px,100%);padding:20px;overflow:auto;text-align:center}
 .first-chat>.primary{margin-top:24px}
-.starter-state{text-align:center;padding-block:18px;container-type:inline-size}
+.starter-state{container-type:inline-size}
 .welcome-mark{display:flex;align-items:center;justify-content:center;gap:8px;font-size:18px;font-weight:650;color:var(--accent)}
 .starter-state h1{font-size:clamp(20px,4.6cqi,29px);margin:16px 0 8px}
 .starter-state p{margin:0 0 24px;color:var(--muted)}
@@ -71,21 +71,21 @@ button:focus-visible,.button:focus-visible,input:focus-visible,textarea:focus-vi
 .sidebar nav+nav {margin-top:12px;border-top:1px solid var(--line)}
 .sidebar .new-chat {min-height:36px;margin-bottom:8px}
 .sidebar .palette-trigger {order:-1;flex:none}
-.today,.starter-state {width:min(100%,680px);margin-inline:auto;flex:none}
-.today {padding-top:24px}
-.today h1 {font-size:clamp(22px,3vw,30px);margin:8px 0 24px}
+.today,.starter-state {width:min(100%,760px);margin-inline:auto;flex:none}
+.today {padding-top:8px}
+.today h1 {font-size:clamp(22px,3vw,30px);margin:8px 0 4px}
 .today small {font-size:14px;color:var(--muted)}
 .today button {display:flex;width:100%;justify-content:flex-start;text-align:left;gap:16px;padding:12px 16px;margin:8px 0;overflow-wrap:anywhere;border-radius:12px}
 .today strong {color:var(--accent);flex:none}
 .messages>* {flex-shrink:0}
-.messages .starter-state {margin-block:12px}
+.messages .starter-state {margin-block:0}
 .message-body {min-width:0;overflow-wrap:anywhere;font-size:15px}
 .message-body table,.message-body pre {display:block;max-width:100%;overflow:auto}
 .message-tools {display:flex;gap:4px}
 .message-tools button {min-height:32px;font-size:12px;padding:4px 8px;background:transparent;color:inherit}
 .composer textarea {field-sizing:content;max-height:min(200px,28vh);overflow:auto}
 .composer .primary {min-height:40px}
-button:focus-visible,.composer:focus-within {outline:2px solid var(--accent);outline-offset:2px}
+.composer textarea:focus-visible {outline:none}
 .host-banner:hover {transform:translateX(-50%)}
 .host-banner+.host-banner {top:50px}
 @media(prefers-color-scheme:light) {
@@ -189,7 +189,7 @@ button:focus-visible,.composer:focus-within {outline:2px solid var(--accent);out
   cursor: pointer;
   font-weight: 600;
 }
-.privacy-row input {
+:is(.privacy-row input, .preference-switch) {
   appearance: none;
   order: 1;
   flex: none;
@@ -201,7 +201,7 @@ button:focus-visible,.composer:focus-within {outline:2px solid var(--accent);out
   background: var(--muted);
   cursor: inherit;
 }
-.privacy-row input::before {
+:is(.privacy-row input, .preference-switch)::before {
   content: "";
   display: block;
   width: 16px;
@@ -209,9 +209,9 @@ button:focus-visible,.composer:focus-within {outline:2px solid var(--accent);out
   background: white;
   border-radius: 50%;
 }
-.privacy-row input:checked {background: var(--accent)}
-.privacy-row input:checked::before {transform: translateX(16px)}
-.privacy-row input:disabled {opacity: .55; cursor: default}
+:is(.privacy-row input, .preference-switch):checked {background: var(--accent)}
+:is(.privacy-row input, .preference-switch):checked::before {transform: translateX(16px)}
+:is(.privacy-row input, .preference-switch):disabled {opacity: .55; cursor: default}
 .privacy-row p, .core-memory {
   margin: 7px 0 0;
   font-size: 13px;
@@ -286,3 +286,268 @@ button:focus-visible,.composer:focus-within {outline:2px solid var(--accent);out
 @media (max-width: 1080px) {
   .memory-layout {grid-template-columns: minmax(0, 1fr)}
 }
+
+/* 工作区导航与页面状态 */
+.view-options, .run-explorer .run-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: fit-content;
+  padding: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 12px;
+}
+.view-options {margin-bottom: 16px}
+.view-options button, .run-explorer .run-toolbar button {
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+}
+.view-options button[aria-pressed=true], .run-explorer .run-toolbar button.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.page-head label {font-size: 13px; color: var(--muted)}
+.page-head select, .preferences .settings-section select {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+.page-body > .empty {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.page-body > .empty svg, .run-empty svg {
+  color: var(--accent);
+  background: var(--accent-soft);
+  width: 44px;
+  height: 44px;
+  padding: 10px;
+  border-radius: 14px;
+}
+.page-body > .empty h3 {color: var(--ink)}
+.today h2 {font-size: 13px; color: var(--muted); margin: 20px 0 8px}
+.today-agenda:not(:has(button)) {display: none}
+.today button {font-size: 14px; line-height: 1.5; background: var(--surface)}
+.today button:hover {border-color: var(--accent)}
+.today .inline-actions button {width: auto; margin: 0; padding: 7px 10px}
+.inbox h2, .schedule-heading, .computer-grid h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  margin: 0;
+}
+.schedule-heading {margin: 24px 0 14px}
+.schedule-heading svg, .computer-grid svg, .card-head > svg {color: var(--accent)}
+.page-body > .card-grid > .card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+}
+.page-body > .card-grid :is(h3,p,dl) {margin: 0}
+.page-body > .card-grid :is(.card-actions,footer) {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  font-size: 13px;
+}
+.artifact-kind {display: flex; align-items: center; gap: 8px; color: var(--accent); font-size: 12px}
+.artifact-grid small {color: var(--muted)}
+.artifact-grid footer :is(button,a) {padding: 7px 10px}
+.preferences {font-size: 14px}
+.preferences .settings-section {margin-bottom: 14px; padding: 20px}
+.preferences summary {font-weight: 600; cursor: pointer; font-size: 15px}
+.preferences details[open] > summary {margin-bottom: 16px}
+.preferences .provider-tabs, .preferences .inline-actions {flex-wrap: wrap}
+.preferences input[type=checkbox] {accent-color: var(--accent)}
+.preferences .form-grid > label > input {min-width: 0}
+.page-body .approval {flex-direction: column; align-items: stretch; gap: 14px; font-size: 14px}
+.page-body .approval-actions {
+  align-self: stretch;
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  justify-content: flex-end;
+}
+.page-body .approval-actions select {margin-right: auto}
+.page-body .approval summary {cursor: pointer; color: var(--muted); font-size: 13px}
+.computer-grid {align-items: start; height: auto; font-size: 14px}
+.computer-grid h3 {margin-bottom: 14px}
+.computer-grid dl {row-gap: 14px; font-size: 13px}
+.computer-grid dd {text-align: right}
+.permission-state {background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 3px 7px}
+.observation p {line-height: 1.65; color: var(--muted)}
+.observation img {display: block; margin-top: 14px}
+
+/* 首页没有日程时，让问候、快捷入口和输入框组成一组。 */
+.home-messages {
+  padding: 24px;
+  gap: 22px;
+  min-height: 0;
+}
+.home-messages + .composer {max-width: 760px}
+.home-messages:not(:has(.today button, .today p)) {
+  flex: 0 1 auto;
+  margin-block-start: auto;
+}
+.home-messages:not(:has(.today button, .today p)) + .composer {
+  margin-bottom: auto;
+}
+.home-messages .today > small {display: block; font-size: 13px}
+.home-messages .today h1 {letter-spacing: -.02em; line-height: 1.4}
+.starter-prompts button {font-size: 14px; padding: 14px; border-radius: 12px}
+.starter-prompts button:hover {border-color: var(--accent); background: var(--accent-soft)}
+.starter-prompts svg:last-child {color: var(--muted)}
+.composer {padding: 12px 14px; border-radius: 18px}
+.composer textarea {display: block; padding: 5px 3px; line-height: 1.6; font-size: 15px}
+.composer-row {justify-content: flex-start; margin-top: 8px; font-size: 13px}
+.composer-row button {padding: 7px 10px; border-radius: 9px}
+
+.composer-row small {margin-left: auto}
+.composer-row button.primary {min-height: 34px; padding-inline: 18px}
+@media (max-width:850px) {
+  .composer-row button.primary {margin-left: auto}
+}
+
+.preferences :is(.notification-settings,.access-settings) {
+  padding: 20px 24px;
+  box-shadow: none;
+}
+.preferences :is(.notification-settings,.access-settings) h2 {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  margin: 0 0 14px;
+}
+.preferences h2 svg {color: var(--accent)}
+.preference-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  min-height: 54px;
+  padding-block: 10px;
+  border-top: 1px solid var(--line);
+}
+label.preference-row, .preference-row select {cursor: pointer}
+.preference-row button {flex: none; color: var(--danger); font-size: 13px}
+.preference-row > div {overflow-wrap: anywhere}
+.preference-row small {display: block; margin-top: 4px; color: var(--muted)}
+.preferences :is(.notification-settings,.access-settings) p:not([role=alert]) {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.preferences .access-settings p:not(:last-child) {padding-bottom: 14px}
+.quiet-times {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  margin-top: 14px;
+  font-size: 13px;
+}
+.quiet-times input {
+  background: var(--surface);
+  color: var(--ink);
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.composer-row .mode-switch {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+}
+.mode-switch button, .composer-row .temporary-trigger {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+.mode-switch button {padding: 6px 10px; border-radius: 7px}
+.mode-switch button:hover, .composer-row .temporary-trigger:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  transform: none;
+}
+.mode-switch button[aria-pressed=true] {
+  color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(24,33,62,.13);
+  font-weight: 600;
+}
+.temporary-back {background: rgba(16,24,44,.26); backdrop-filter: blur(3px)}
+.modal.temporary-chat {
+  width: min(600px, calc(100% - 40px));
+  max-height: calc(100dvh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  font-size: 14px;
+  box-shadow: 0 20px 65px rgba(15,24,48,.18);
+}
+.temporary-chat h2, .temporary-chat footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+}
+.temporary-chat h2 {font-size: 18px}
+.temporary-chat h2 svg {color: var(--accent)}
+.temporary-chat p {margin: 0; line-height: 1.7}
+#temporary-notice {font-size: 13px; color: var(--muted)}
+.temporary-log {
+  overflow-y: auto;
+  min-height: 90px;
+  max-height: 36vh;
+  border-block: 1px solid var(--line);
+  padding-block: 14px;
+}
+.temporary-log > div + div {margin-top: 14px}
+.temporary-log strong {font-size: 12px; color: var(--muted)}
+.temporary-log .assistant strong {color: var(--accent)}
+.temporary-log p {white-space: pre-wrap; overflow-wrap: anywhere; user-select: text}
+.temporary-chat textarea {
+  width: 100%;
+  min-height: 112px;
+  max-height: 22vh;
+  field-sizing: content;
+  resize: none;
+  padding: 13px;
+  border-radius: 12px;
+  line-height: 1.6;
+}
+.temporary-chat textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.temporary-chat footer {flex-wrap: wrap; justify-content: flex-end; font-size: 13px}
+.temporary-chat footer small {margin-right: auto; color: var(--muted); font-size: 12px}
+.temporary-chat [role=alert] {color: var(--danger)}

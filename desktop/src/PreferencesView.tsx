@@ -20,6 +20,8 @@ function Status({ value }: { value: string }) {
 
 // 设置页读取模型配置与扩展状态；API Key 输入框始终使用空白草稿。
 function PreferencesView() {
+  const sections=['偏好与授权','模型与服务','扩展与知识'] as const
+  const [section,setSection]=useState<typeof sections[number]>('偏好与授权')
   const info = useQuery({ queryKey: ['system'], queryFn: () => rpc.call<any>('system.info') })
   const settings = useQuery({ queryKey: ['model-settings'], queryFn: () => rpc.call<any>('model_settings.get') })
   const extensions = useQuery({ queryKey: ['extensions'], queryFn: () => rpc.call<any>('extension.list') })
@@ -53,7 +55,16 @@ function PreferencesView() {
         <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
       </select></label>}
     </header>
-    <div className="page-body"><div className="settings-grid"><LocalPreferences/>{window.koreNext?.desktop&&<AccessSettings/>}{[info,settings,extensions].map((q,i)=>q.isError?<button key={i} onClick={()=>q.refetch()}>{["诊断","模型","扩展"][i]}加载失败，重试</button>:null)}
+    <div className="page-body preferences">
+      <nav className="view-options" aria-label="设置分类">
+        {sections.map(name=><button key={name} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
+      </nav>
+      <div hidden={section!=='偏好与授权'}>
+        <LocalPreferences/>
+        {window.koreNext?.desktop&&<AccessSettings/>}
+      </div>
+      {[info,settings,extensions].map((q,i)=>q.isError?<button key={i} onClick={()=>q.refetch()}>{["诊断","模型","扩展"][i]}加载失败，重试</button>:null)}
+      <div hidden={section!=='模型与服务'}>
       <section className="settings-section"><div className="section-heading"><h2>服务诊断</h2>{settings.data?.restart_required&&<Status value="restart_required"/>}</div><dl>
         <dt>版本</dt><dd>{info.data?.version}</dd><dt>数据库</dt><dd className="mono">{info.data?.database}</dd>
         <dt>工作区</dt><dd className="mono">{info.data?.workspace}</dd><dt>RPC 方法</dt><dd>{info.data?.rpc_methods?.length || 0}</dd>
@@ -70,8 +81,10 @@ function PreferencesView() {
           <div className="inline-actions"><button onClick={() => test.mutate()}>{test.isPending ? <RefreshCw size={14}/> : null}测试连接</button><button className="primary" onClick={() => save.mutate()}>保存并设为默认</button></div>
           {test.data && <><Status value={test.data.success ? 'available' : 'failed'}/>{test.data.error&&<p className="form-error">{test.data.error}</p>}</>} {save.error && <p className="form-error">{String(save.error)}</p>}
         </div>}
-        <div className="role-settings"><h3>后台模型角色</h3>{(['reflection','maintenance','summary','skill_learning'] as const).map(role=>{const value=roles[role]||{};return <div className="role-row" key={role}><span><strong>{{reflection:'运行后反思',maintenance:'记忆维护',summary:'上下文摘要',skill_learning:'技能学习'}[role]}</strong><small>实际使用：{settings.data?.active_roles?.[role]?.provider||'—'} / {settings.data?.active_roles?.[role]?.model||'—'}</small></span><label><input type="checkbox" checked={value.enabled??true} onChange={e=>setRoles({...roles,[role]:{...value,enabled:e.target.checked}})}/>启用</label><label><input type="checkbox" checked={value.inherit_main??true} onChange={e=>setRoles({...roles,[role]:{...value,inherit_main:e.target.checked}})}/>继承主模型</label>{value.inherit_main===false&&<div className="role-override"><select aria-label={`${role} Provider`} value={value.provider||provider} onChange={e=>setRoles({...roles,[role]:{...value,provider:e.target.value}})}>{settings.data?.providers.map((item:any)=><option key={item.provider} value={item.provider}>{item.label}</option>)}</select><input aria-label={`${role} 模型`} placeholder="模型名" value={value.model||''} onChange={e=>setRoles({...roles,[role]:{...value,model:e.target.value}})}/></div>}</div>})}</div>
+        <details className="role-settings"><summary>后台模型角色</summary>{(['reflection','maintenance','summary','skill_learning'] as const).map(role=>{const value=roles[role]||{};return <div className="role-row" key={role}><span><strong>{{reflection:'运行后反思',maintenance:'记忆维护',summary:'上下文摘要',skill_learning:'技能学习'}[role]}</strong><small>实际使用：{settings.data?.active_roles?.[role]?.provider||'—'} / {settings.data?.active_roles?.[role]?.model||'—'}</small></span><label><input type="checkbox" checked={value.enabled??true} onChange={e=>setRoles({...roles,[role]:{...value,enabled:e.target.checked}})}/>启用</label><label><input type="checkbox" checked={value.inherit_main??true} onChange={e=>setRoles({...roles,[role]:{...value,inherit_main:e.target.checked}})}/>继承主模型</label>{value.inherit_main===false&&<div className="role-override"><select aria-label={`${role} Provider`} value={value.provider||provider} onChange={e=>setRoles({...roles,[role]:{...value,provider:e.target.value}})}>{settings.data?.providers.map((item:any)=><option key={item.provider} value={item.provider}>{item.label}</option>)}</select><input aria-label={`${role} 模型`} placeholder="模型名" value={value.model||''} onChange={e=>setRoles({...roles,[role]:{...value,model:e.target.value}})}/></div>}</div>})}</details>
       </section>
+      </div>
+      <div hidden={section!=='扩展与知识'}>
       <details className="settings-section span-2"><summary>扩展管理</summary><ExtensionManager data={extensions.data} refresh={() => extensions.refetch()}/></details>
       <details className="settings-section span-2"><summary>知识审核与实验</summary><KnowledgeGovernance skills={extensions.data?.skill_candidates || []} installedSkills={extensions.data?.skills || []} refreshSkills={() => extensions.refetch()}/></details>
     </div></div>

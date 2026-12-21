@@ -114,11 +114,11 @@ async function smoke(){
     }
     await capture(theme)
     if(theme!=='system'){
-      await evaluate("const trigger=document.querySelector('.today button:last-child');trigger.focus();trigger.click()")
+      await evaluate("const trigger=document.querySelector('.today > button:last-child');trigger.focus();trigger.click()")
       await wait("document.querySelector('.task-drawer .run-detail-header')")
       await capture(theme+'-任务抽屉')
       await evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
-      await wait("document.activeElement===document.querySelector('.today button:last-child')")
+      await wait("document.activeElement===document.querySelector('.today > button:last-child')")
     }
     const result=await evaluate(`(async()=>{
       const box=document.querySelector('.composer').getBoundingClientRect()
@@ -134,7 +134,30 @@ async function smoke(){
     console.log(theme,result)
     assert.equal(result.agenda,theme==='system'?0:3)
     assert.equal(result.visible,true)
+    const layout=await evaluate(`(()=>{
+      const editor=document.querySelector('.composer textarea')
+      editor.focus()
+      const composer=editor.closest('.composer')
+      const prompts=document.querySelector('.starter-prompts').getBoundingClientRect()
+      const box=composer.getBoundingClientRect()
+      return {outline:getComputedStyle(editor).outlineStyle,outer:getComputedStyle(composer).outlineStyle,
+        gap:box.top-prompts.bottom,offset:Math.abs(box.left-prompts.left)}
+    })()`)
+    assert.equal(layout.outline,'none')
+    assert.equal(layout.outer,'none')
+    if(theme==='system')assert.ok(layout.gap>=12&&layout.gap<=32&&layout.offset<2,JSON.stringify(layout))
     assert.equal(result.found,'对话 999')
+    await evaluate("document.querySelector('.temporary-trigger').click()")
+    await wait("document.querySelector('.temporary-chat textarea')")
+    assert.ok(await evaluate(`(()=>{
+      const dialog=document.querySelector('.temporary-chat')
+      const editor=dialog.querySelector('textarea').getBoundingClientRect()
+      const footer=dialog.querySelector('footer').getBoundingClientRect()
+      return editor.width>dialog.clientWidth*.85 && editor.bottom<footer.top &&
+        footer.bottom<=innerHeight && dialog.scrollWidth<=dialog.clientWidth
+    })()`))
+    await evaluate("document.querySelector('.temporary-chat footer button').click()")
+    await wait("!document.querySelector('.temporary-chat')")
     const history=await evaluate(`(async()=>{
       const frame=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
       document.querySelector('.conversation-row button').click()
@@ -171,6 +194,15 @@ async function smoke(){
       console.log(page,clipped)
       if(page==='设置')assert.equal(await evaluate("document.querySelector('.page-head select').value"),theme)
       await capture(theme+'-'+page)
+      if(page==='设置'||page==='审批'){
+        const count=await evaluate("document.querySelectorAll('.view-options button').length")
+        assert.equal(count,page==='设置'?3:2)
+        for(let i=1;i<count;i++){
+          await evaluate("document.querySelectorAll('.view-options button')["+i+"].click()")
+          await wait("document.querySelectorAll('.view-options button')["+i+"].ariaPressed==='true'")
+          assert.ok(await evaluate("document.querySelector('.page-body').scrollWidth<=document.querySelector('.page-body').clientWidth+2"),page)
+        }
+      }
     }
   }
   win.setContentSize(430,390)

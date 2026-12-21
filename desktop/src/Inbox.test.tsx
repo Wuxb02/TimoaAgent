@@ -94,3 +94,19 @@ it('归档与永久删除分开确认',async()=>{
   fireEvent.click(await screen.findByText('删除记忆'))
   await waitFor(()=>expect(desktop).toHaveBeenCalledWith('memory.delete',{id:'m'}))
 })
+
+it('临时对话在输入法确认及换行时不提交，回车发送后可退出',async()=>{
+  const close=vi.fn()
+  const desktop=start(<TemporaryChat close={close}/>)
+  const editor=screen.getByLabelText('临时消息')
+  fireEvent.change(editor,{target:{value:'你好'}})
+  for(const flags of [{isComposing:true},{keyCode:229},{shiftKey:true}]){
+    fireEvent.keyDown(editor,{key:'Enter',...flags})
+  }
+  expect(desktop).not.toHaveBeenCalled()
+  fireEvent.keyDown(editor,{key:'Enter'})
+  await screen.findByText('收到')
+  expect(desktop).toHaveBeenCalledWith('temporary.chat',{messages:[{role:'user',content:'你好'}]})
+  fireEvent.keyDown(editor,{key:'Escape'})
+  expect(close).toHaveBeenCalledOnce()
+})

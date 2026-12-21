@@ -34,9 +34,15 @@ export function Today({open, openRun}:{
       : q.isPending ? <p key={i}>正在读取{['审批','日程','任务'][i]}…</p> : null)}
     <Followup now={now} openRun={openRun} candidate={work.find(run=>['failed','interrupted'].includes(run.status)
       && !localStorage.getItem('followup-dismissed-'+run.id)&& now.getTime()-Date.parse(run.updated_at)>=3600000)}/>
+    {pending.length>0 && <h2>需要你确认</h2>}
     {pending.length>0 && <button onClick={()=>open('approvals')}><strong>待确认 · {pending.length}</strong>{approvalTitle(pending[0])}</button>}
-    {window.koreNext?.desktop&&<ReminderSummary open={()=>open('automations')}/>}{agenda.map(item=><button key={item.id} onClick={()=>open('automations')}>
+    <div className="today-agenda">
+      <h2>今日日程</h2>
+      {window.koreNext?.desktop&&<ReminderSummary open={()=>open('automations')}/>}
+      {agenda.map(item=><button key={item.id} onClick={()=>open('automations')}>
       <strong>{new Date(item.next_run_at!).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</strong>{item.title}</button>)}
+    </div>
+    {work.length>0&&<h2>任务动态</h2>}
     {work.slice(0,5).map(run=><button key={run.id} onClick={()=>openRun(run.id)}>
       <strong>{{running:'执行中',pending:'待执行',interrupted:'已中断',failed:'失败'}[run.status]}</strong>{run.user_message}</button>)}
   </section>
