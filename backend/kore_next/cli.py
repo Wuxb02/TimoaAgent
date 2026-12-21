@@ -15,7 +15,7 @@ async def chat() -> None:
     print("TimoaAgent CLI（输入 /quit 退出）")
     try:
         while True:
-            text = input("You> ").strip()
+            text = (await asyncio.to_thread(input, "You> ")).strip()
             if text in {"/quit", "/exit"}:
                 break
             if not text:

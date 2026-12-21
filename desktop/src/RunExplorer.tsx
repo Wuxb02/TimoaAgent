@@ -1,3 +1,5 @@
+import { overviewRuns,pendingApprovals } from './overview'
+import { useConfirmAction } from './ConfirmDialog'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
@@ -30,7 +32,7 @@ function elapsed(start:string|undefined,end:string|null|undefined):string {
 }
 
 function statusLabel(value:string):string {
-  return ({pending:'等待中',running:'进行中',completed:'已完成',failed:'失败',interrupted:'已中断',cancelled:'已取消'} as Record<string,string>)[value]||value
+  return ({pending:'待执行',paused:'已暂停',waiting:'等待确认',running:'进行中',completed:'已完成',failed:'失败',interrupted:'已中断',cancelled:'已取消'} as Record<string,string>)[value]||value
 }
 
 function EmptyRun({title,hint}:{title:string;hint:string}){
@@ -147,28 +149,46 @@ function TracePanel({events}:{events:TraceEvent[]}){
 
 // 从 Run 列表进入事件轨迹，支持按类别查看模型、工具、审批与上下文变化。
 export default function RunExplorer({onOpenConversation,initialRunId}:{onOpenConversation(id:string):void;initialRunId?:string|null}){
-  const [selected,setSelected]=useState('')
+  const confirmAction=useConfirmAction()
+  const [selected,setSelected]=useState(initialRunId||'')
   useEffect(()=>{if(initialRunId)setSelected(initialRunId)},[initialRunId])
   const [filter,setFilter]=useState<RunFilter>('all')
-  const runs=useQuery({queryKey:['runs'],queryFn:()=>rpc.call<{runs:Run[]}>('run.list',{limit:200}).then(result=>result.runs),refetchInterval:15000})
-  const visible=useMemo(()=>runs.data?.filter(run=>filter==='all'||(filter==='active'?['pending','running'].includes(run.status):['failed','interrupted','cancelled'].includes(run.status)))||[],[runs.data,filter])
+  const runs=useQuery(overviewRuns)
+  const approvals=useQuery(pendingApprovals)
+  const waiting=approvals.data?.find(item=>item.run_id===selected)
+  const visible=useMemo(()=>runs.data?.filter(run=>filter==='all'||(filter==='active'?['pending','running'].includes(run.status):['failed','interrupted','cancelled'].includes(run.status)||approvals.data?.some(item=>item.run_id===run.id)))||[],[runs.data,filter,approvals.data])
   useEffect(()=>{if(!selected&&runs.data?.[0])setSelected(runs.data[0].id)},[runs.data,selected])
   const trace=useQuery({queryKey:['trace',selected],enabled:!!selected,queryFn:()=>rpc.call<RunTracePayload>('trace.get',{run_id:selected}),refetchInterval:query=>['pending','running'].includes(query.state.data?.trace.status||'')?2500:false})
-  const interrupt=useMutation({mutationFn:(id:string)=>rpc.call('run.interrupt',{run_id:id}),onSuccess:()=>{runs.refetch();trace.refetch()}})
+  const interrupt=useMutation({mutationFn:(id:string)=>rpc.call('run.interrupt',{run_id:id}),onSuccess:()=>{runs.refetch();if(selected)trace.refetch()}})
   const recover=useMutation({mutationFn:(id:string)=>rpc.call<{run:Run}>('run.recover',{run_id:id}),onSuccess:result=>{setSelected(result.run.id);runs.refetch()}})
   const current=trace.data
-  const run=runs.data?.find(item=>item.id===selected)
-  return <section className="page run-explorer"><header className="page-head"><div><h1>运行记录</h1><p>查看每次执行的用量、上下文、活动、交付物和完整事件。</p></div><button onClick={()=>{runs.refetch();trace.refetch()}}><RefreshCw size={15}/>刷新</button></header><div className="page-body run-explorer-body"><div className="run-toolbar" aria-label="运行筛选">{(['all','active','attention'] as RunFilter[]).map(item=><button key={item} className={filter===item?'active':''} aria-pressed={filter===item} onClick={()=>setFilter(item)}>{item==='all'?'全部':item==='active'?'进行中':'需处理'}</button>)}</div><div className="run-layout"><aside className="run-list" aria-label="运行列表">{runs.isPending?<p className="run-muted">正在读取运行记录…</p>:runs.isError?<div className="run-query-error" role="alert">运行列表加载失败。<button onClick={()=>runs.refetch()}>重试</button></div>:visible.length?visible.map(item=><button key={item.id} className={selected===item.id?'active':''} aria-current={selected===item.id?'true':undefined} onClick={()=>setSelected(item.id)}><span className={`run-state-dot ${item.status}`}/><span className="run-list-copy"><strong>{item.user_message||`Run ${item.id.slice(0,8)}`}</strong><small>{statusLabel(item.status)} · {when(item.created_at)}</small></span><ChevronRight size={15}/></button>):<EmptyRun title="没有匹配的运行" hint="切换筛选条件，或从对话中发起任务。"/>}</aside><div className="run-detail">{!selected?<EmptyRun title="选择一次运行" hint="查看完整执行信息。"/>:trace.isPending?<p className="run-muted">正在读取运行详情…</p>:trace.isError||!current?<div className="run-query-error" role="alert">运行详情加载失败。<button onClick={()=>trace.refetch()}>重试</button></div>:<>
-    <div className="run-detail-header"><div><span className={`run-status ${current.trace.status}`}>{statusLabel(current.trace.status)}</span><h2>{run?.user_message||`Run ${selected.slice(0,8)}`}</h2><p>{current.trace.provider} / {current.trace.model} · 开始 {when(current.trace.started_at)} · 耗时 {elapsed(current.trace.started_at,current.trace.completed_at)}</p></div><div className="run-detail-actions">{current.trace.conversation_id&&<button onClick={()=>onOpenConversation(current.trace.conversation_id!)}><ArrowLeft size={15}/><MessageSquare size={15}/>返回会话</button>}{current.trace.status==='running'&&<button className="danger" disabled={interrupt.isPending} onClick={()=>interrupt.mutate(selected)}><Square size={14}/>中断</button>}{['failed','cancelled','interrupted'].includes(current.trace.status)&&<button disabled={recover.isPending} onClick={()=>recover.mutate(selected)}><RotateCcw size={14}/>恢复运行</button>}</div></div>
+  const listed=runs.data?.find(item=>item.id===selected)
+  const older=useQuery({queryKey:['run',selected],enabled:!!selected&&runs.isSuccess&&!listed,
+    queryFn:async()=>(await rpc.call<{run:Run}>('run.get',{run_id:selected})).run})
+  const run=listed||older.data
+  return <section className="page run-explorer"><header className="page-head"><div><h1>我的任务</h1><p>查看执行进度、处理异常或返回来源对话。</p></div><button onClick={()=>{runs.refetch();if(selected)trace.refetch()}}><RefreshCw size={15}/>刷新</button></header><div className="page-body run-explorer-body"><div className="run-toolbar" aria-label="运行筛选">{(['all','active','attention'] as RunFilter[]).map(item=><button key={item} className={filter===item?'active':''} aria-pressed={filter===item} onClick={()=>setFilter(item)}>{item==='all'?'全部':item==='active'?'进行中':'需处理'}</button>)}</div><div className="run-layout"><aside className="run-list" aria-label="运行列表">{runs.isPending?<p className="run-muted">正在读取运行记录…</p>:runs.isError?<div className="run-query-error" role="alert">运行列表加载失败。<button onClick={()=>runs.refetch()}>重试</button></div>:visible.length?visible.map(item=><button key={item.id} className={selected===item.id?'active':''} aria-current={selected===item.id?'true':undefined} onClick={()=>setSelected(item.id)}><span className={`run-state-dot ${item.status}`}/><span className="run-list-copy"><strong>{item.user_message||`Run ${item.id.slice(0,8)}`}</strong><small>{statusLabel(approvals.data?.some(a=>a.run_id===item.id)?'waiting':item.status)} · {when(item.created_at)}</small></span><ChevronRight size={15}/></button>):<EmptyRun title="没有匹配的运行" hint="切换筛选条件，或从对话中发起任务。"/>}</aside><div className="run-detail">{!selected?<EmptyRun title="选择一次运行" hint="查看完整执行信息。"/>:trace.isPending?<p className="run-muted">正在读取运行详情…</p>:trace.isError||!current?<div className="run-query-error" role="alert">运行详情加载失败。<button onClick={()=>trace.refetch()}>重试</button></div>:<>
+    <div className="run-detail-header"><div><span className={`run-status ${current.trace.status}`}>{statusLabel(waiting?'waiting':current.trace.status)}</span><h2>{run?.user_message||`Run ${selected.slice(0,8)}`}</h2><p>开始 {when(current.trace.started_at)} · 耗时 {elapsed(current.trace.started_at,current.trace.completed_at)}</p></div><div className="run-detail-actions">{current.trace.conversation_id&&<button onClick={()=>onOpenConversation(current.trace.conversation_id!)}><ArrowLeft size={15}/><MessageSquare size={15}/>返回会话</button>}{current.trace.status==='running'&&<button className="danger" disabled={interrupt.isPending} onClick={async()=>{if(await confirmAction({title:"确认中断任务？",message:"已发生的外部操作不会撤销。恢复前请核对执行记录。",confirmLabel:"中断"}))interrupt.mutate(selected)}}><Square size={14}/>中断</button>}{current.recovery?.available&&<button disabled={recover.isPending} onClick={async()=>{if(await confirmAction({title:"继续执行任务？",message:"请先核对已完成的操作和成果，避免重复执行。",confirmLabel:"继续"}))recover.mutate(selected)}}><RotateCcw size={14}/>恢复运行</button>}</div></div>
     {(run?.error||current.trace.stop_reason&&current.trace.stop_reason!=='completed')&&<div className="run-stop-note" role="status"><strong>结束原因：{current.trace.stop_reason||'错误'}</strong>{run?.error&&<p>{run.error}</p>}</div>}
     {(interrupt.error||recover.error)&&<div className="run-query-error" role="alert">{String(interrupt.error||recover.error)}</div>}
+    {current.recovery&&<p role="status">{current.recovery.updated_at&&<>检查点保存于 {when(current.recovery.updated_at)} · 从第 {current.recovery.next_step} 步继续。 </>}{current.recovery.reason}</p>}
+    <p className="next-action">{waiting?'等待确认 · '+waiting.reason+'。请前往审批核对操作。':
+      ['interrupted','failed','cancelled'].includes(current.trace.status)?
+      '查看下方活动和成果。仅当存在已保存的检查点时可恢复，恢复前请核对已完成的操作。':
+      current.trace.status==='completed'?'任务完成，可查看成果或返回会话。':
+      activityEntries(current.events).at(-1)?.title||'等待执行进度'}</p>
+    {run?.error&&<p role="alert">{run.error}</p>}
+    {run?.stop_reason&&<p>停止原因 · {run.stop_reason}</p>}
+    <Section id="run-activity" title="活动时间线" hint="按发生顺序概括模型、工具、审批和运行状态。"><ActivityPanel events={current.events}/></Section>
+    <Section id="run-artifacts" title="本次交付物" hint="只显示当前 Run 发布的文件和链接。"><ArtifactPanel runId={selected}/></Section>
+    <details key={selected}><summary>技术详情 · 用量、预算与执行记录</summary><p>{current.trace.provider} / {current.trace.model}</p>
     <nav className="run-section-nav" aria-label="运行详情章节"><a href="#run-usage">用量</a><a href="#run-budget">预算</a><a href="#run-context">上下文</a><a href="#run-activity">活动</a><a href="#run-artifacts">交付物</a><a href="#run-trace">Trace</a></nav>
     <Section id="run-usage" title="模型用量" hint="提供商返回的实际用量，按主 Agent 与后台模型分开显示。"><UsagePanel data={current}/></Section>
     <Section id="run-budget" title="运行预算" hint="Token 与模型调用次数均可触发提醒、收尾或上限。"><BudgetPanel data={current}/></Section>
     <Section id="run-context" title="上下文" hint="逐步检查模型输入构成与历史压缩。"><ContextPanel events={current.events}/></Section>
-    <Section id="run-activity" title="活动时间线" hint="按发生顺序概括模型、工具、审批和运行状态。"><ActivityPanel events={current.events}/></Section>
-    <Section id="run-artifacts" title="本次交付物" hint="只显示当前 Run 发布的文件和链接。"><ArtifactPanel runId={selected}/></Section>
+
+
     <Section id="run-trace" title="原始技术 Trace" hint="按模型步骤分组；展开事件可查看完整原始字段。"><TracePanel events={current.events}/></Section>
+    </details>
     <footer className="run-technical-footer"><span>Run ID</span><code>{current.trace.run_id}</code><span>事件</span><strong>{current.trace.event_count}</strong><span>步骤</span><strong>{current.trace.steps}</strong></footer>
   </>}</div></div></div></section>
 }

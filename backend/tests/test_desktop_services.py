@@ -1,0 +1,230 @@
+import asyncio
+import secrets
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from kore_next.agent import ModelClient, ModelReply
+from kore_next.application import Application, RpcFault
+from kore_next.config import Settings
+from kore_next.desktop_api import DesktopAPI
+from kore_next.secrets import SecretStore
+
+
+@pytest.fixture
+async def api(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        workspace_dir=tmp_path / "work",
+        user_skills_dir=tmp_path / "skills",
+        api_key="",
+        memory_embedding_api_key="",
+        computer_enabled=False,
+    )
+    with (
+        patch.object(SecretStore, "permission_signing_key", return_value=secrets.token_bytes(32)),
+        patch.object(SecretStore, "get", return_value=""),
+    ):
+        app = Application(settings)
+        await app.start()
+        try:
+            yield DesktopAPI(app, tmp_path / "private")
+        finally:
+            await app.close()
+
+
+async def test_permissions(api):
+    store = api.app.permission_rules
+    args = dict(tool_name="write_file", arguments={"path": "sample"})
+    rule = await store.add(**args, scope="global", scope_id="*", effect="allow", description="test")
+    target = dict(args, conversation_id="c", run_id="r")
+    assert (await store.evaluate(**target)).effect == "allow"
+    (item,) = await api.dispatch("permissions.list", {})
+    assert item["id"] == rule["id"] and "matcher_json" not in item
+    await api.dispatch("permissions.revoke", item)
+    assert (await store.evaluate(**target)).effect == "ask"
+
+
+async def test_temporary_chat(api):
+    messages = [{"role": "user", "content": "独立会话"}]
+    reply = ModelReply("ok", None, [], {})
+    with patch.object(ModelClient, "complete", new=AsyncMock(return_value=reply)) as model:
+        assert await api.dispatch("temporary.chat", dict(messages=messages)) == "ok"
+        model.assert_awaited_once_with(messages, [], [])
+    for table in ["messages", "events", "memories", "runs"]:
+        assert not await api.app.db.fetchall(f"SELECT * FROM {table}")
+
+
+async def test_memory_management(api):
+    memory = api.app.memory_service
+    item = await memory.create(title="偏好", summary="简洁", content="中文简洁", reason="manual", source_ref="manual")
+    checks = dict.fromkeys(["relevance", "source", "applicability", "sensitive_information", "prompt_injection"], True)
+    await memory.approve(item["id"], reviewer="test", checks=checks)
+    for method, status in [("archive", "archived"), ("restore", "active")]:
+        await api.dispatch("memory." + method, item)
+        assert (await memory.get(item["id"], touch=False))["status"] == status
+    await api.dispatch("memory.delete", item)
+    await memory.initialize()
+    assert not await api.app.db.fetchall("SELECT * FROM memories")
+    assert not await api.app.db.fetchall("SELECT * FROM memories_fts")
+    assert not memory.store.path(item["id"]).exists()
+
+
+async def test_recovery_lock(api):
+    app = api.app
+    cid = (await app.conversation_create({}))["conversation"]["id"]
+    run = await app._new_run(cid, "test", "normal")
+    rid = run["id"]
+    await app.db.execute("UPDATE runs SET status='interrupted' WHERE id=?", (rid,))
+    await app.checkpoints.save(run_id=rid, conversation_id=cid, sequence=1, state={"next_step": 1})
+    with patch.object(app, "_execute_run", new=AsyncMock(return_value={})):
+        results = await asyncio.gather(
+            *(app.run_recover({"run_id": rid}) for _ in range(2)),
+            return_exceptions=True,
+        )
+    assert sum(isinstance(result, RpcFault) for result in results) == 1
+    assert len(await app.db.fetchall("SELECT * FROM runs WHERE recovered_from_run_id=?", (rid,))) == 1
+
+
+async def test_desktop_access(api):
+    import httpx
+    from fastapi import FastAPI
+
+    assert "reminder.create" not in api.app.methods()
+    await api.register()
+    server = FastAPI()
+    server.add_api_route("/desktop", api.endpoint, methods=["POST"])
+    transport = httpx.ASGITransport(app=server)
+    auth = {"Authorization": "Bearer " + api.token}
+    request = {"method": "reminder.list", "params": {}}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        for headers in [{}, {"Authorization": "Bearer wrong"}, {**auth, "Origin": "https://example.org"}]:
+            assert (await client.post("/desktop", headers=headers, json=request)).status_code == 403
+        assert (await client.post("/desktop", headers=auth, json=request)).json()["result"]["items"] == []
+        for name in ["delivery.claim", "conversation.send", "model_settings.get"]:
+            reply = await client.post("/desktop", headers=auth, json=dict(request, method=name))
+            assert reply.json() == {"error": "NOT_ALLOWED"}
+        api.token = secrets.token_hex(32)
+        assert (await client.post("/desktop", headers=auth, json=request)).status_code == 403
+    before = await api.dispatch("inbox.watch", {})
+    watch = asyncio.create_task(api.dispatch("inbox.watch", {"version": before}))
+    await asyncio.sleep(0)
+    await api.dispatch("reminder.preferences.update", {"timezone": "UTC"})
+    assert await asyncio.wait_for(watch, 1) != before
+
+
+async def test_approval_race_and_unknown_effect(api):
+    app = api.app
+    cid = (await app.conversation_create({}))["conversation"]["id"]
+    run = await app._new_run(cid, "test", "normal")
+    rid = run["id"]
+    await app.db.execute("UPDATE runs SET status='interrupted' WHERE id=?", (rid,))
+    await app.checkpoints.save(run_id=rid, conversation_id=cid, sequence=1, state={"next_step": 1})
+    await app._event(run, "tool_call", step=1, tool_call={"name": "write_file"})
+    with pytest.raises(RpcFault, match="未核实"):
+        await app.run_recover({"run_id": rid})
+    await app.checkpoints.save(run_id=rid, conversation_id=cid, sequence=2, state={"next_step": 2})
+    with pytest.raises(RpcFault, match="外部操作"):
+        await app.run_recover({"run_id": rid})
+    waiter = asyncio.create_task(app._request_approval(rid, "call", {"tool_name": "write_file"}, "test"))
+    async with asyncio.timeout(3):
+        while not app.approval_waiters:
+            await asyncio.sleep(0.01)
+    aid = next(iter(app.approval_waiters))
+    results = await asyncio.gather(*(app.approval_deny({"approval_id": aid}) for _ in range(2)), return_exceptions=True)
+    assert sum(isinstance(result, RpcFault) for result in results) == 1
+    assert not await waiter
+
+
+async def test_memory_input_and_switch(api):
+    app = api.app
+    checks = dict.fromkeys(["relevance", "source", "applicability", "sensitive_information", "prompt_injection"], True)
+
+    async def review(item):
+        await app.memory_approve({"memory_id": item["id"], "checks": checks})
+
+    base = dict(applicability="user", title="Python formatting", summary="Use Ruff", content="Ruff", source_ref="manual")
+    item = (await app.memory_propose(base))["memory"]
+    await review(item)
+    update = dict(base, summary="Use Black", content="Black", memory_id=item["id"])
+    new = (await app.memory_revise(update))["memory"]
+    await review(new)
+
+    async def ask():
+        answer = f"OK [memory:{new['id']}] [memory:{item['id']}]"
+        reply = ModelReply(answer, None, [], {})
+        with patch.object(ModelClient, "complete", new=AsyncMock(return_value=reply)) as model, patch.object(app, "_post_run", new=AsyncMock()):
+            cid = (await app.conversation_create({}))["conversation"]["id"]
+            result = await app.conversation_send({"conversation_id": cid, "content": "Python formatting"})
+            messages = (await app.conversation_get({"conversation_id": cid}))["messages"]
+            return model.await_args.args[0][0]["content"], messages[-1], result["run"]["id"]
+
+    content, response, rid = await ask()
+    assert "Use Black" in content and "Use Ruff" not in content
+    assert response["memory_inputs"][0]["id"] == new["id"]
+    assert response["memory_citations"] == [{"id": new["id"], "title": "Python formatting"}]
+    await api.dispatch("memory.enabled", {"enabled": False})
+    assert not await api.dispatch("memory.enabled", {})
+    with pytest.raises(RpcFault):
+        await app.tool_call("memory_list", {}, run_id=rid, mode="normal")
+    content, response, _ = await ask()
+    assert "Use Black" not in content and "memory_inputs" not in response
+    await api.dispatch("memory.enabled", {"enabled": True})
+    await api.dispatch("memory.delete", new)
+    assert "Use Black" not in (await ask())[0]
+
+
+async def test_task_continuation_is_scoped(api):
+    app = api.app
+    tasks = app.task_service
+    task = await tasks.create(title="写报告", goal="授权目标", conversation_id="old")
+    await tasks.create(title="其他", goal="未选目标", conversation_id="old")
+    pending = await tasks.create(title="计划", goal="未批准", status="pending")
+    with pytest.raises(ValueError, match="NOT_ACTIVE"):
+        await api.dispatch("task.continue", pending)
+    cid = await api.dispatch("task.continue", task)
+    assert not (await app.conversation_get({"conversation_id": cid}))["messages"]
+    assert not await tasks.active_context("other")
+    assert not await tasks.active_context(None)
+    text = await tasks.active_context(cid, run_id="authorized")
+    assert "授权目标" in text and "未选目标" not in text
+    assert "authorized" in (await tasks.get(task["id"]))["run_ids"]
+    await app.conversation_delete({"conversation_id": cid})
+    assert not await tasks.active_context(cid)
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("shell", {"command": "rm isolated-sample.txt"}),
+        ("http_request", {"method": "POST", "url": "https://example.invalid/messages"}),
+        ("http_request", {"method": "PUT", "url": "https://example.invalid/publications"}),
+    ],
+)
+async def test_sensitive_tools_wait_before_effect(api, name, args):
+    from kore_next.agent import ToolExecutor
+
+    app = api.app
+    tool = ToolExecutor(
+        app.settings, app._request_approval, app.publish_artifact, app.remember,
+        app.mcp_manager, app.computer, app,
+    )
+    tool.activated_tools.add(name)
+    cid = (await app.conversation_create({}))["conversation"]["id"]
+    run = await app._new_run(cid, "权限边界测试", "normal")
+    with (
+        patch.object(tool.sandbox, "run", new=AsyncMock()) as command,
+        patch.object(tool, "_http_request", new=AsyncMock()) as network,
+    ):
+        task = asyncio.create_task(tool.execute(run["id"], name, args, "call"))
+        async with asyncio.timeout(3):
+            while not app.approval_waiters:
+                assert not task.done()
+                await asyncio.sleep(0.01)
+        command.assert_not_called()
+        network.assert_not_called()
+        await app.approval_deny({"approval_id": next(iter(app.approval_waiters))})
+        with pytest.raises(PermissionError, match="Denied"):
+            await task
+        command.assert_not_called()
+        network.assert_not_called()

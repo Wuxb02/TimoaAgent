@@ -45,6 +45,20 @@ docker compose logs -f koreagent
 
 容器使用命名卷保存数据库、工作区和用户 Skill。`docker compose down` 不会删除这些卷。端口只映射到宿主机的 `127.0.0.1:8765`
 
+## macOS 一键启动
+
+安装 `uv` 和 Node.js 20+（含 npm），确保端口 `8765` 和 `5173` 空闲。
+
+在访达中双击项目根目录下的 [start.command](./start.command) 即可启动桌面应用。也可以在项目根目录的终端中运行：
+
+```bash
+./start.command
+```
+
+首次启动时，脚本会在缺少虚拟环境时创建 Python 3.12 环境，安装后端依赖并按需安装前端依赖。请保持终端窗口打开，等待后端和 Vite 就绪后，Electron 桌面窗口会自动打开。
+
+在桌面应用中按 `Command + Q` 退出，脚本会一并停止本次启动的服务。
+
 ## Windows 开发启动
 
 需要 Python 3.11+、Node.js 20+ 和 npm。在 PowerShell 中执行：

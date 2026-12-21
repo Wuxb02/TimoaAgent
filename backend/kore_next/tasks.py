@@ -22,14 +22,14 @@ class TaskService:
         status: str | None = None,
         conversation_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        rows = await self.db.fetchall("SELECT data_json FROM tasks ORDER BY updated_at DESC LIMIT ?", (limit,))
-        tasks = [loads(row["data_json"], {}) for row in rows]
-        return [
-            task
-            for task in tasks
-            if (status is None or task.get("status") == status)
-            and (conversation_id is None or task.get("owner_conversation_id") == conversation_id)
-        ]
+        rows = await self.db.fetchall(
+            "SELECT data_json FROM tasks WHERE (? IS NULL OR json_extract(data_json,'$.status')=?) "
+            "AND (? IS NULL OR json_extract(data_json,'$.owner_conversation_id')=? "
+            "OR id IN (SELECT task_id FROM task_continuations WHERE conversation_id=?)) "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (status, status, conversation_id, conversation_id, conversation_id, limit),
+        )
+        return [loads(row["data_json"], {}) for row in rows]
 
     async def get(self, task_id: str) -> dict[str, Any]:
         row = await self.db.fetchone("SELECT data_json FROM tasks WHERE id=?", (task_id,))
@@ -149,12 +149,10 @@ class TaskService:
         return task
 
     async def active_context(self, conversation_id: str | None, *, run_id: str | None = None) -> str:
-        tasks = await self.list(limit=100)
-        active = [
-            task
-            for task in tasks
-            if task.get("status") in {"active", "blocked"} and (conversation_id is None or task.get("owner_conversation_id") == conversation_id)
-        ]
+        if not conversation_id:
+            return ""
+        tasks = await self.list(limit=100, conversation_id=conversation_id)
+        active = [task for task in tasks if task.get("status") in {"active", "blocked"}]
         if not active:
             return ""
         lines = []

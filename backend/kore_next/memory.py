@@ -235,6 +235,33 @@ class MemoryService:
             await self.remove_core(memory["core_key"])
         return memory
 
+    async def restore(self, memory_id: str) -> None:
+        memory = await self.get(memory_id, touch=False)
+        if memory["status"] != "archived" or not memory.get("review"):
+            raise ValueError("NOT_RESTORABLE")
+        key = memory.get("core_key")
+        if key and key in await self.core_entries():
+            raise ValueError("CORE_CONFLICT")
+        memory.update(status="active", updated_at=now(), revision=memory["revision"] + 1)
+        memory.pop("archive_reason", None)
+        await self._save(memory)
+        if key:
+            await self.update_core(key, memory["content"])
+
+    async def delete(self, memory_id: str) -> None:
+        memory = await self.get(memory_id, touch=False)
+        path = self.store.path(memory_id)
+        if memory.get("core_key") and memory["status"] == "active":
+            await self.remove_core(memory["core_key"])
+        # 移除 Markdown 来源后再提交索引删除，回滚时由启动对账恢复文件。
+        async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            await conn.execute("DELETE FROM memories_fts WHERE id=?", (memory_id,))
+            await conn.execute("DELETE FROM memory_vectors WHERE id=?", (memory_id,))
+            await conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+            path.unlink(missing_ok=True)
+            await conn.commit()
+
     async def index(self) -> str:
         rows = await self.db.fetchall("SELECT data_json FROM memories WHERE status='active' ORDER BY updated_at DESC")
         lines = []

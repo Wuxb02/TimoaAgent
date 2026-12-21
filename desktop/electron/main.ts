@@ -1,4 +1,6 @@
-import { app, BrowserWindow, Notification, ipcMain, shell } from 'electron'
+import { attachDesktop } from './desktopApi'
+import { pathToFileURL } from 'node:url'
+import { app, BrowserWindow, Notification, nativeTheme, ipcMain, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
@@ -23,6 +25,7 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   })
   const developmentUrl = surfaceUrl()
+  attachDesktop(win,developmentUrl||pathToFileURL(path.join(__dirname,'../../dist/index.html')).href)
   if (developmentUrl) win.loadURL(developmentUrl)
   else win.loadFile(path.join(__dirname, '../../dist/index.html'))
 }
@@ -46,6 +49,10 @@ function showApprovalWindow() {
 }
 
 app.whenReady().then(() => {
+  ipcMain.handle('set-theme', (_event, theme: unknown) => {
+    if (theme !== 'dark' && theme !== 'light' && theme !== 'system') throw new Error('无效的主题')
+    nativeTheme.themeSource = theme
+  })
   ipcMain.handle('open-external', (_e, url: string) => shell.openExternal(url))
   ipcMain.handle('notify', (_e, title: string, body: string) => new Notification({ title, body }).show())
   ipcMain.handle('show-approval', () => showApprovalWindow())

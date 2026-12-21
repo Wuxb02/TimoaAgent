@@ -40,3 +40,22 @@ function redactText(value: string): string {
   if (value.length <= 80) return value
   return `${value.slice(0, 77)}…`
 }
+
+export function belongsToChat(
+  approval: Pick<Approval, 'conversation_id' | 'run_id'>,
+  conversationId: string,
+  runIds: Set<string>,
+) {
+  if (!conversationId) return false
+  if (approval.conversation_id) return approval.conversation_id === conversationId
+  return !!approval.run_id && runIds.has(approval.run_id)
+}
+
+export function approvalImpact(tool:string) {
+  if (/delete|remove|trash/.test(tool)) return '将删除目标内容，可能无法恢复。'
+  if (/publish|send|post/.test(tool)) return '内容可能发送给其他人或公开发布，请核对接收对象。'
+  if (/write|edit|replace/.test(tool)) return '将写入或修改目标内容，已有数据可能被覆盖。'
+  if (tool==='shell_execute') return '将执行命令，可能更改文件或系统状态。'
+  if (tool.startsWith('computer_')) return '将直接操作当前桌面，请核对目标应用与操作内容。'
+  return '请核对操作参数。无法确认影响时请选择拒绝。'
+}

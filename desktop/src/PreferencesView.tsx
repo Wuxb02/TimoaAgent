@@ -1,3 +1,5 @@
+import { AccessSettings } from './Privacy'
+import { LocalPreferences } from './LocalPreferences'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
@@ -41,9 +43,18 @@ function PreferencesView() {
   const restart = useMutation({ mutationFn: () => rpc.call('system.restart', {}), onSuccess: () => { settings.refetch(); extensions.refetch() } })
 
   return <section className="page">
-    <header className="page-head"><div><h1>设置</h1><p>配置模型服务、运行环境和扩展能力。</p></div></header>
-    <div className="page-body"><div className="settings-grid">
-      <section className="settings-section"><div className="section-heading"><h2>Host</h2>{settings.data?.restart_required&&<Status value="restart_required"/>}</div><dl>
+    <header className="page-head"><div><h1>设置</h1><p>配置模型服务、运行环境和扩展能力。</p></div>
+      {window.koreNext&&<label>外观 <select defaultValue={localStorage.getItem('timoa-theme')||'system'}
+        onChange={async event=>{
+          const theme=event.target.value
+          await window.koreNext!.setTheme(theme)
+          localStorage.setItem('timoa-theme',theme)
+        }}>
+        <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+      </select></label>}
+    </header>
+    <div className="page-body"><div className="settings-grid"><LocalPreferences/>{window.koreNext?.desktop&&<AccessSettings/>}{[info,settings,extensions].map((q,i)=>q.isError?<button key={i} onClick={()=>q.refetch()}>{["诊断","模型","扩展"][i]}加载失败，重试</button>:null)}
+      <section className="settings-section"><div className="section-heading"><h2>服务诊断</h2>{settings.data?.restart_required&&<Status value="restart_required"/>}</div><dl>
         <dt>版本</dt><dd>{info.data?.version}</dd><dt>数据库</dt><dd className="mono">{info.data?.database}</dd>
         <dt>工作区</dt><dd className="mono">{info.data?.workspace}</dd><dt>RPC 方法</dt><dd>{info.data?.rpc_methods?.length || 0}</dd>
         <dt>工作区沙箱</dt><dd>{info.data?.execution_capabilities?.workspace_sandbox==='unavailable'?'不可用：Shell 与默认 MCP 将拒绝启动':info.data?.execution_capabilities?.workspace_sandbox||'未知'}</dd>
@@ -61,8 +72,8 @@ function PreferencesView() {
         </div>}
         <div className="role-settings"><h3>后台模型角色</h3>{(['reflection','maintenance','summary','skill_learning'] as const).map(role=>{const value=roles[role]||{};return <div className="role-row" key={role}><span><strong>{{reflection:'运行后反思',maintenance:'记忆维护',summary:'上下文摘要',skill_learning:'技能学习'}[role]}</strong><small>实际使用：{settings.data?.active_roles?.[role]?.provider||'—'} / {settings.data?.active_roles?.[role]?.model||'—'}</small></span><label><input type="checkbox" checked={value.enabled??true} onChange={e=>setRoles({...roles,[role]:{...value,enabled:e.target.checked}})}/>启用</label><label><input type="checkbox" checked={value.inherit_main??true} onChange={e=>setRoles({...roles,[role]:{...value,inherit_main:e.target.checked}})}/>继承主模型</label>{value.inherit_main===false&&<div className="role-override"><select aria-label={`${role} Provider`} value={value.provider||provider} onChange={e=>setRoles({...roles,[role]:{...value,provider:e.target.value}})}>{settings.data?.providers.map((item:any)=><option key={item.provider} value={item.provider}>{item.label}</option>)}</select><input aria-label={`${role} 模型`} placeholder="模型名" value={value.model||''} onChange={e=>setRoles({...roles,[role]:{...value,model:e.target.value}})}/></div>}</div>})}</div>
       </section>
-      <section className="settings-section span-2"><ExtensionManager data={extensions.data} refresh={() => extensions.refetch()}/></section>
-      <section className="settings-section span-2"><KnowledgeGovernance skills={extensions.data?.skill_candidates || []} installedSkills={extensions.data?.skills || []} refreshSkills={() => extensions.refetch()}/></section>
+      <details className="settings-section span-2"><summary>扩展管理</summary><ExtensionManager data={extensions.data} refresh={() => extensions.refetch()}/></details>
+      <details className="settings-section span-2"><summary>知识审核与实验</summary><KnowledgeGovernance skills={extensions.data?.skill_candidates || []} installedSkills={extensions.data?.skills || []} refreshSkills={() => extensions.refetch()}/></details>
     </div></div>
   </section>
 }

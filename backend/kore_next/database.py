@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE TABLE IF NOT EXISTS tasks(
  id TEXT PRIMARY KEY, data_json TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_continuations(
+ conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS approvals(
  id TEXT PRIMARY KEY, data_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL
 );
@@ -71,6 +75,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 );
 CREATE TABLE IF NOT EXISTS memory_vectors(
  id TEXT PRIMARY KEY, model TEXT NOT NULL, content_hash TEXT NOT NULL, vector_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_inputs(
+ message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+ memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+ PRIMARY KEY(message_id,memory_id)
 );
 CREATE TABLE IF NOT EXISTS checkpoints(
  run_id TEXT PRIMARY KEY, conversation_id TEXT, sequence INTEGER NOT NULL,
@@ -107,11 +116,35 @@ CREATE TABLE IF NOT EXISTS wiki_entries(
  data_json TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_project_status ON wiki_entries(project_id,status,updated_at);
+CREATE TABLE IF NOT EXISTS reminders(
+ id TEXT PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, message TEXT NOT NULL,
+ due_at INTEGER NOT NULL, timezone TEXT NOT NULL, status TEXT NOT NULL,
+ created_at INTEGER NOT NULL, parent_id TEXT UNIQUE REFERENCES reminders(id),
+ blocked_at INTEGER, error_code TEXT
+);
+CREATE TABLE IF NOT EXISTS reminder_rules(
+ reminder_id TEXT PRIMARY KEY REFERENCES reminders(id), recurrence TEXT NOT NULL,
+ replaces_id TEXT UNIQUE REFERENCES reminders(id)
+);
+CREATE INDEX IF NOT EXISTS reminder_due ON reminders(status,due_at,id);
+CREATE INDEX IF NOT EXISTS reminder_history ON reminders(created_at,id);
+CREATE TABLE IF NOT EXISTS notifications(
+ id TEXT PRIMARY KEY, reminder_id TEXT NOT NULL UNIQUE REFERENCES reminders(id),
+ created_at INTEGER NOT NULL, read_at INTEGER, resolution TEXT NOT NULL DEFAULT 'unresolved',
+ resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS inbox_history ON notifications(created_at,id);
+CREATE TABLE IF NOT EXISTS notification_deliveries(
+ id TEXT PRIMARY KEY, notification_id TEXT NOT NULL REFERENCES notifications(id),
+ channel TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL,
+ UNIQUE(notification_id,channel)
+);
+CREATE INDEX IF NOT EXISTS delivery_state ON notification_deliveries(state,updated_at);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 """
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class Database:
@@ -148,8 +181,8 @@ class Database:
     async def connect(self) -> AsyncIterator[aiosqlite.Connection]:
         db = await aiosqlite.connect(self.path)
         db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA foreign_keys=ON")
         try:
+            await db.execute("PRAGMA foreign_keys=ON")
             yield db
         finally:
             await db.close()

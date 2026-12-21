@@ -26,7 +26,9 @@ from .evidence import EvidenceStore
 from .mcp import McpManager, McpToolError
 from .memory import MemoryService
 from .memory_search import OpenAIEmbeddingAdapter
+from .ownership import Owner
 from .permissions import PermissionRuleStore
+from .reminders import Reminders
 from .run_insights import summarize_run_usage
 from .runtime_policy import RepeatedToolCallGuard, RunBudget, RunBudgetConfig, RuntimePolicyError
 from .secrets import SecretStore
@@ -65,7 +67,12 @@ class Application:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or Settings()
         self.settings.ensure_dirs()
+        self.recovery_lock = asyncio.Lock()
+        self.approval_lock = asyncio.Lock()
+        self.owner = Owner(self.settings.data_dir)
         self.db = Database(self.settings.database)
+        self.reminders = Reminders(self.db)
+        self.reminder_task = None
         self.secrets = SecretStore(self.settings.data_dir / "settings")
         self.mcp_manager = McpManager(self.settings.workspace_dir)
         self.computer = ComputerClient(self.settings, self._store_observation)
@@ -108,7 +115,16 @@ class Application:
         return None
 
     async def start(self) -> None:
+        self.owner.acquire()
+        try:
+            await self._initialize()
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _initialize(self) -> None:
         await self.db.initialize()
+        await self.reminders.check_zones()
         await self.rsi.initialize()
         await self.memory_service.initialize()
         await self.memory_service.migrate_unreviewed()
@@ -117,12 +133,21 @@ class Application:
         mcp = await self._mcp()
         await self.mcp_manager.start(mcp["servers"])
         await self.computer.start()
+        await self.db.execute(
+            "UPDATE runs SET status='interrupted',stop_reason='host_restart',updated_at=? "
+            "WHERE status IN ('pending','running') AND source IS NULL", (now(),)
+        )
+        for item in await self.db.fetchall("SELECT id FROM approvals WHERE status='pending'"):
+            await self._cancel_approval(item["id"])
         await self._restore_automation_runs()
         self.automation_task = asyncio.create_task(self._automation_loop())
+        self.reminder_task = asyncio.create_task(self.reminders.run())
 
     async def close(self) -> None:
-        if self.automation_task:
-            self.automation_task.cancel()
+        jobs = [job for job in (self.automation_task, self.reminder_task) if job]
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
         for task in self.running.values():
             task.cancel()
         for task in self.background_tasks:
@@ -137,6 +162,7 @@ class Application:
         await asyncio.gather(*self.running.values(), *self.background_tasks, return_exceptions=True)
         await self.mcp_manager.close()
         await self.computer.close()
+        self.owner.release()
 
     def methods(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
         return {
@@ -419,9 +445,17 @@ class Application:
         if not row:
             raise RpcFault(-32000, "Conversation not found")
         msgs = await self.db.fetchall("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
+        references = await self.db.fetchall(
+            "SELECT i.message_id,m.id,json_extract(m.data_json,'$.title') title FROM memory_inputs i "
+            "JOIN messages s ON s.id=i.message_id JOIN memories m ON m.id=i.memory_id WHERE s.conversation_id=?", (cid,)
+        )
+        inputs = {}
+        for entry in references:
+            inputs.setdefault(entry["message_id"], []).append({"id": entry["id"], "title": entry["title"]})
         messages = [
             {
                 "role": m["role"],
+                **({"memory_inputs": inputs[m["id"]]} if m["id"] in inputs else {}),
                 "content": m["content"],
                 "name": m["name"],
                 "tool_call_id": m["tool_call_id"],
@@ -430,6 +464,11 @@ class Application:
             }
             for m in msgs
         ]
+        for message in messages:
+            if not message.get("memory_inputs"):
+                continue
+            cited = set(re.findall(r"\[memory:([0-9a-f]{32})\]", message["content"] or ""))
+            message["memory_citations"] = [entry for entry in message["memory_inputs"] if entry["id"] in cited]
         return {"conversation": self._conversation(row, len(messages)), "messages": messages}
 
     async def conversation_search(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -497,6 +536,11 @@ class Application:
                 ),
             )
             await db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (stamp, cid))
+            for memory_id in message.get("memory_ids", []):
+                await db.execute(
+                    "INSERT OR IGNORE INTO memory_inputs SELECT ?,id FROM memories WHERE id=?",
+                    (cursor.lastrowid, memory_id),
+                )
             if auto_title != "新对话":
                 updated = await db.execute(
                     "UPDATE conversations SET title=? WHERE id=? AND title='新对话' AND NOT EXISTS "
@@ -613,11 +657,7 @@ class Application:
         await self._add_message(cid, {"role": "user", "content": content})
         run = await self._new_run(cid, content, mode)
         task = asyncio.create_task(self._execute_run(run))
-        self.running[run["id"]] = task
-        try:
-            result = await task
-        finally:
-            self.running.pop(run["id"], None)
+        result = await self._await_run(run["id"], task)
         return {
             "conversation_id": cid,
             "content": result["final_message"].get("content"),
@@ -625,6 +665,18 @@ class Application:
             "result": result,
             "plan_task_id": result.get("plan_task_id"),
         }
+
+    async def _await_run(self, rid: str, task: asyncio.Task):
+        # 连接断开只取消等待响应，显式中断和 Host 关闭仍直接取消执行任务。
+        self.running[rid] = task
+
+        def finished(job):
+            self.running.pop(rid, None)
+            if not job.cancelled():
+                job.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     async def _active_model_config(self) -> dict[str, Any]:
         saved = await self.db.get_json("model_settings", {})
@@ -641,6 +693,8 @@ class Application:
         try:
             model_config = await self._active_model_config() if trial is None else {}
             model = ModelClient(self.settings, model_config) if trial is None else trial
+            remember = await self.db.get_json("memory_enabled", True)
+            cues = ""
             if recovery_state:
                 # Recovery resumes from model-facing messages and cumulative usage,
                 # so the new run inherits its predecessor's budget and tool state.
@@ -673,14 +727,19 @@ class Application:
                 ]
                 recent_user = (user_messages[:-1] if user_messages and user_messages[-1] == run["user_message"][:300] else user_messages)[-3:]
                 recall_query = "\n".join([run["user_message"][:1000], *recent_user, task_context[:500]])
+                if remember:
+                    cues = await self.memory_service.recall(recall_query)
+                    if cues:
+                        base_system += "\n仅当回答引用已提供的长期记忆时，在对应内容后注明 [memory:记忆ID]，使用原始的32位ID。"
+
                 decision = await self.context_manager.prepare(
                     conversation_id=run["conversation_id"],
                     history=prepared_history,
                     provider=str(model_config.get("provider") or self.settings.provider),
                     model=str(model_config.get("model") or self.settings.model),
                     base_system=base_system,
-                    core_memory=await self.memory_service.render_core(),
-                    memory_index=await self.memory_service.recall(recall_query),
+                    core_memory=await self.memory_service.render_core() if remember else "",
+                    memory_index=cues,
                     wiki_index=await self.wiki_service.index(),
                     task_context=task_context,
                     skill_catalog=self._skill_catalog(await self._skills()),
@@ -752,6 +811,9 @@ class Application:
                         **self.run_budget.event_fields(budget_decision),
                     )
                 base_tools, extra_tools = tools.tool_definitions(run["mode"])
+                if not remember:
+                    base_tools = [tool for tool in base_tools if not tool["function"]["name"].startswith(("memory_", "core_memory_"))]
+                    extra_tools = [tool for tool in extra_tools if not tool["function"]["name"].startswith(("memory_", "core_memory_"))]
                 if force_final:
                     base_tools = []
                     extra_tools = []
@@ -924,7 +986,10 @@ class Application:
                     "reasoning": reply.reasoning,
                     "tool_calls": reply.tool_calls,
                 }
-                await self._add_message(run["conversation_id"], assistant)
+                # 仅记录进入本次实际请求的召回条目，不推断模型如何使用它们。
+                ids = [mid for mid in re.findall(r"^- ([0-9a-f]{32}):", cues, re.MULTILINE)
+                       if any(mid in str(m.get("content")) for m in request_messages if m["role"] == "system")]
+                await self._add_message(run["conversation_id"], {**assistant, "memory_ids": ids})
                 await self._event(
                     run,
                     "assistant_message",
@@ -1095,7 +1160,7 @@ class Application:
                 result=result,
                 stop_reason="completed",
             )
-            if trial is None:
+            if trial is None and remember and await self.db.get_json("memory_enabled", True):
                 self._track_background(asyncio.create_task(self._post_run(run, result)))
             return result
         except asyncio.CancelledError:
@@ -1354,7 +1419,46 @@ class Application:
         return await self.run_get(params)
 
     async def run_recover(self, params: dict[str, Any]) -> dict[str, Any]:
-        # 只恢复有检查点的终止 Run；新 Run 继承旧 Run 的消息和用量状态。
+        async with self.recovery_lock:
+            old = (await self.run_get(params))["run"]
+            info = await self._recovery_info(old)
+            if not info["available"]:
+                raise RpcFault(-32001, info["reason"])
+            run, checkpoint = await self._prepare_recovery(params)
+        task = asyncio.create_task(self._execute_run(run, checkpoint["state"]))
+        result = await self._await_run(run["id"], task)
+        return {"recovered_from_run_id": old["id"], "run": run, "result": result}
+
+    async def _recovery_info(self, run):
+        rid = run["id"]
+        checkpoint = await self.checkpoints.get(rid)
+        if not checkpoint:
+            return {"available": False, "reason": "尚无已保存的检查点"}
+        step = checkpoint["state"].get("next_step", 1)
+        info = {"next_step": step, "updated_at": checkpoint["updated_at"]}
+        reason = ""
+        if run["status"] not in {"failed", "cancelled", "interrupted"}:
+            reason = "任务当前不可恢复"
+        elif await self.db.fetchone("SELECT id FROM runs WHERE recovered_from_run_id=?", (rid,)):
+            reason = "已有后续任务，请查看后续记录"
+        elif await self.db.fetchone(
+            "SELECT 1 FROM events WHERE run_id=? AND type='tool_call' AND json_extract(data_json,'$.step')>=?", (rid, step)
+        ):
+            reason = "检查点后有未核实的工具操作，已阻止自动重放"
+        elif await self.db.fetchone(
+            "WITH RECURSIVE lineage(id) AS (SELECT ? UNION "
+            "SELECT r.recovered_from_run_id FROM runs r JOIN lineage l ON r.id=l.id) "
+            "SELECT 1 FROM events WHERE run_id IN (SELECT id FROM lineage) AND type='tool_call' "
+            "AND COALESCE(json_extract(data_json,'$.tool_call.name'),'') NOT IN "
+            "('read_file','list_files','get_current_time','tool_catalog') LIMIT 1",
+            (rid,),
+        ):
+            reason = "此前可能已有外部操作，无法保证重复执行安全，请核实结果后另建任务"
+        elif not await self.db.get_json("memory_enabled", True):
+            reason = "关闭记忆后不能重放可能含有历史记忆的检查点"
+        return dict(info, available=not reason, reason=reason)
+
+    async def _prepare_recovery(self, params):
         old = (await self.run_get(params))["run"]
         if old["status"] not in {"failed", "cancelled", "interrupted"}:
             raise RpcFault(-32001, "Run is not recoverable")
@@ -1368,13 +1472,7 @@ class Application:
             recovered_from_run_id=old["id"],
         )
         await self.checkpoints.clone(old["id"], run["id"])
-        task = asyncio.create_task(self._execute_run(run, checkpoint["state"]))
-        self.running[run["id"]] = task
-        try:
-            result = await task
-        finally:
-            self.running.pop(run["id"], None)
-        return {"recovered_from_run_id": old["id"], "run": run, "result": result}
+        return run, checkpoint
 
     async def trace_get(self, params: dict[str, Any]) -> dict[str, Any]:
         run = (await self.run_get(params))["run"]
@@ -1405,7 +1503,7 @@ class Application:
             {key: value for key, value in event.items() if key != "request"} if event.get("type") == "model_request" else event
             for event in events
         ]
-        return {"trace": trace, "events": visible_events, "usage_summary": usage_summary}
+        return {"trace": trace, "events": visible_events, "usage_summary": usage_summary, "recovery": await self._recovery_info(run)}
 
     async def _request_approval(self, run_id: str, call_id: str, arguments: dict[str, Any], reason: str) -> bool:
         stamp, aid = now(), uid()
@@ -1461,10 +1559,17 @@ class Application:
             pass
         try:
             return await future
+        except asyncio.CancelledError:
+            await self._cancel_approval(aid)
+            raise
         finally:
             self.approval_waiters.pop(aid, None)
 
     async def _cancel_approval(self, approval_id: str) -> None:
+        async with self.approval_lock:
+            await self._cancel_pending(approval_id)
+
+    async def _cancel_pending(self, approval_id: str) -> None:
         try:
             approval = (await self.approval_get({"approval_id": approval_id}))["approval"]
         except RpcFault:
@@ -1499,6 +1604,10 @@ class Application:
         return {"approval": loads(row["data_json"], {})}
 
     async def _resolve_approval(self, aid: str, decision: bool, *, scope: str = "once") -> dict[str, Any]:
+        async with self.approval_lock:
+            return await self._decide_once(aid, decision, scope)
+
+    async def _decide_once(self, aid: str, decision: bool, scope: str):
         approval = (await self.approval_get({"approval_id": aid}))["approval"]
         if approval["status"] != "pending":
             raise RpcFault(-32001, "Approval is already resolved")
@@ -2055,6 +2164,8 @@ class Application:
     async def tool_call(self, name: str, arguments: dict[str, Any], *, run_id: str, mode: str) -> Any:
         run = (await self.run_get({"run_id": run_id}))["run"]
         conversation_id = run.get("conversation_id")
+        if name.startswith(("memory_", "core_memory_")) and not await self.db.get_json("memory_enabled", True):
+            raise RpcFault(-32001, "已关闭长期记忆")
         if name == "history_search":
             query = str(required(arguments, "query"))
             limit = max(1, min(int(arguments.get("limit", 20)), 100))

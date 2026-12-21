@@ -3,7 +3,7 @@ import { rpcUrl } from './apiConfig'
 export type NotificationHandler = (params: any) => void
 
 export class RpcError extends Error {
-  constructor(public code: number, message: string, public data?: unknown) { super(message) }
+  constructor(public code: number, message: string, public data?: unknown) { super(message==="Agent run failed" && data && typeof data==="object" && "message" in data && typeof data.message==="string" ? "任务失败 · "+data.message : message) }
 }
 
 class RpcClient {

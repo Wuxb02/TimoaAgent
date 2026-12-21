@@ -4,8 +4,11 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import re
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -17,6 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__
 from .application import Application, RpcFault
 from .config import Settings
+from .desktop_api import DesktopAPI
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("koreagent_next.server")
@@ -53,9 +57,10 @@ class Hub:
             await self.remove(client)
 
 
-def create_app(application: Application | None = None) -> FastAPI:
+def create_app(application: Application | None = None, desktop_dir: Path | None = None) -> FastAPI:
     """装配本地 HTTP、WebSocket 入口及 Application 生命周期。"""
     application = application or Application()
+    desktop = DesktopAPI(application, desktop_dir) if desktop_dir and os.name=="posix" else None
     hub = Hub()
     application.broadcast = hub.broadcast
 
@@ -64,6 +69,8 @@ def create_app(application: Application | None = None) -> FastAPI:
         await application.start()
         logger.info("TimoaAgent Host started")
         try:
+            if desktop:
+                await desktop.register()
             yield
         finally:
             await application.close()
@@ -72,6 +79,9 @@ def create_app(application: Application | None = None) -> FastAPI:
     app.state.application, app.state.hub = application, hub
     if application.settings.web_dir:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+
+    if desktop:
+        app.add_api_route("/desktop", desktop.endpoint, methods=["POST"], include_in_schema=False)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -163,7 +173,11 @@ def create_app(application: Application | None = None) -> FastAPI:
                 if exc.data is not None:
                     error["data"] = exc.data
                 await ws.send_json({"jsonrpc": "2.0", "id": request_id, "error": error})
+        except WebSocketDisconnect:
+            return
         except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
             if request_id is not None:
                 await ws.send_json(
                     {
@@ -226,8 +240,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args()
     settings = Settings()
+    settings = replace(settings, port=args.port or settings.port, host=args.host or settings.host)
+    directory = Path.home() / ".timoa-desktop" if settings.host == "127.0.0.1" else None
     uvicorn.run(
-        create_app(Application(settings)),
+        create_app(Application(settings), directory),
         host=args.host or settings.host,
         port=args.port or settings.port,
         log_level="info",
