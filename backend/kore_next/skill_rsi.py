@@ -159,7 +159,7 @@ class SkillRSI:
             return {}
         rows = await self.db.fetchall(
             "SELECT e.run_id,min(e.sequence) AS first_read,r.status FROM events e JOIN runs r ON r.id=e.run_id "
-            "WHERE e.type='tool_result' AND json_extract(e.data_json,'$.tool_result.skill_ref.name')=? "
+            "WHERE r.source IS NOT 'reminder' AND e.type='tool_result' AND json_extract(e.data_json,'$.tool_result.skill_ref.name')=? "
             "AND json_extract(e.data_json,'$.tool_result.skill_ref.scope')='project' "
             "AND json_extract(e.data_json,'$.tool_result.skill_ref.version')=? "
             "AND json_extract(e.data_json,'$.tool_result.skill_ref.hash')=? "
@@ -262,7 +262,8 @@ class SkillRSI:
     async def after_run(self, rid: str) -> None:
         rows = await self.db.fetchall(
             "SELECT DISTINCT json_extract(data_json,'$.tool_result.skill_ref.name') name FROM events "
-            "WHERE run_id=? AND type='tool_result' AND json_extract(data_json,'$.tool_result.skill_ref.scope')='project'", (rid,))
+            "WHERE run_id=? AND EXISTS(SELECT 1 FROM runs WHERE id=events.run_id AND source IS NOT 'reminder') "
+            "AND type='tool_result' AND json_extract(data_json,'$.tool_result.skill_ref.scope')='project'", (rid,))
         for row in rows:
             await self.auto(row["name"])
 
@@ -350,7 +351,7 @@ class SkillRSI:
                                 "feedback": dict(Counter(s["label"] for s in kept if s["label"])),
                                 "later_tool_errors": dict(sum((Counter(s["later_errors"]) for s in kept), Counter()))}
             for rid in set(source_runs + ([] if withheld else observations.get("run_ids", []))):
-                row = await self.db.fetchone("SELECT user_message FROM runs WHERE id=?", (rid,))
+                row = await self.db.fetchone("SELECT user_message FROM runs WHERE id=? AND source IS NOT 'reminder'", (rid,))
                 if row and any(case.split == "holdout" and case.prompt.strip() == row["user_message"].strip() for case in suite.cases):
                     raise ValueError("Holdout matches a source run")
             config = await self.app._active_model_config()

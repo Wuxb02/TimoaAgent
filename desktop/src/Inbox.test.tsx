@@ -110,3 +110,111 @@ it('临时对话在输入法确认及换行时不提交，回车发送后可退�
   fireEvent.keyDown(editor,{key:'Escape'})
   expect(close).toHaveBeenCalledOnce()
 })
+
+it('摘要按码点截断并合并换行',async()=>{
+  const message='第一行\n'+'🟢'.repeat(120)
+  vi.stubGlobal('koreNext',{desktop:async(method:string)=>({
+    items:method==='notification.list'?[{message}]:[]
+  })})
+  render(<QueryClientProvider client={new QueryClient()}><ReminderSummary open={()=>{}}/></QueryClientProvider>)
+  expect(await screen.findByText('第一行 '+'🟢'.repeat(115)+'…')).toBeTruthy()
+})
+
+it('重连和聚焦补查，卸载后停止刷新',async()=>{
+  const {useInbox}=await import('./Inbox')
+  function Listener(){useInbox();return null}
+  const client=new QueryClient()
+  const sync=vi.spyOn(client,'invalidateQueries')
+  const desktop=vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce(null).mockResolvedValueOnce('new').mockImplementation(()=>new Promise(()=>{}))
+  vi.stubGlobal('koreNext',{desktop})
+  vi.useFakeTimers()
+  try{
+    const view=render(<QueryClientProvider client={client}><Listener/></QueryClientProvider>)
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(sync).toHaveBeenCalledTimes(1)
+    fireEvent.focus(window)
+    expect(sync).toHaveBeenCalledTimes(2)
+    view.unmount()
+    fireEvent.focus(window)
+    expect(sync).toHaveBeenCalledTimes(2)
+  }finally{vi.useRealTimers()}
+})
+
+it('异常时区仍可定位和取消，显示隔离时间与错误次数',async()=>{
+  vi.stubGlobal('koreNext',{desktop:async(method:string)=>{
+    if(method==='reminder.health')return {status:'degraded',consecutive_errors:2,timezone_errors:['Bad/Zone'],
+      metrics:{blocked:1,oldest_blocked:1000,backlog:0,overdue_ms:0,deliveries:{}}}
+    return {items:[{id:'bad',status:'blocked',message:'异常事项',due_at:1000,timezone:'Bad/Zone',error_code:'INVALID_TIMEZONE'}]}
+  }})
+  render(<QueryClientProvider client={new QueryClient()}><ConfirmProvider><Inbox/></ConfirmProvider></QueryClientProvider>)
+  expect(await screen.findByText(/时区异常，原定 UTC 时间/)).toBeTruthy()
+  expect(screen.getByText('取消提醒')).toBeTruthy()
+  expect(screen.getByText(/连续失败 2/)).toBeTruthy()
+  expect(screen.getByText(/最早隔离/)).toBeTruthy()
+})
+
+it.each([false,true])('点击系统通知只读取目标，写入失败可手动重试 %s',async(fail)=>{
+  let read=false
+  let attempts=0
+  const desktop=vi.fn(async(method:string,params:{id?:string})=>{
+    if(method==='reminder.health')return {channel:'online'}
+    if(method==='notification.list')return {items:[]}
+    if(method==='reminder.get')return {id:params.id,message:'选中的提醒',status:'fired',
+      notification_id:'notification',due_at:1000,fired_at:1200,timezone:'UTC',read_at:read?1300:null,resolution:'unresolved'}
+    if(method==='notification.read'){
+      attempts++
+      if(fail&&attempts===1)throw Error('STORAGE_UNAVAILABLE')
+      read=true
+      return true
+    }
+    throw Error(method)
+  })
+  vi.stubGlobal('koreNext',{desktop})
+  render(<QueryClientProvider client={new QueryClient()}><ConfirmProvider><Inbox target="record"/></ConfirmProvider></QueryClientProvider>)
+  expect(await screen.findByText('选中的提醒')).toBeTruthy()
+  expect(screen.getByText('返回收件箱')).toBeTruthy()
+  expect(screen.queryByRole('group',{name:'筛选提醒'})).toBeNull()
+  expect(screen.getByText('投递详情').closest('details')?.open).toBe(false)
+  if(fail){
+    expect(await screen.findByText(/未能标为已读/)).toBeTruthy()
+    fireEvent.click(screen.getByText('标为已读'))
+  }
+  await waitFor(()=>expect(screen.queryByText('标为已读')).toBeNull())
+  expect(read).toBe(true)
+  expect(attempts).toBe(fail?2:1)
+  expect(desktop).toHaveBeenCalledWith('reminder.get',{id:'record'})
+  expect(desktop).toHaveBeenCalledWith('notification.read',{id:'notification'})
+  expect(desktop).not.toHaveBeenCalledWith('notification.resolve',expect.anything())
+})
+
+it('空列表说明当前筛选，历史提示只在历史页显示',async()=>{
+  const desktop=vi.fn(async(method:string)=>method==='reminder.health'
+    ?{status:'ok',channel:'online',preview:false}
+    :{items:[]})
+  vi.stubGlobal('koreNext',{desktop})
+  render(<QueryClientProvider client={new QueryClient()}><ConfirmProvider><Inbox/></ConfirmProvider></QueryClientProvider>)
+  expect(await screen.findByText('暂无待处理提醒')).toBeTruthy()
+  expect(screen.queryByText(/保留在本机历史中/)).toBeNull()
+  expect(screen.getByText(/调度状态/).closest('details')?.open).toBe(false)
+  fireEvent.click(screen.getByLabelText('在系统通知中预览提醒正文'))
+  await waitFor(()=>expect(desktop).toHaveBeenCalledWith('reminder.preferences.update',{preview:true}))
+  fireEvent.click(screen.getByText('全部历史'))
+  expect(await screen.findByText('暂无提醒记录')).toBeTruthy()
+  expect(screen.getByText(/保留在本机历史中/)).toBeTruthy()
+})
+
+it('筛选时区保留当前值，选定后恢复完整列表',async()=>{
+  start(<ReminderForm done={vi.fn()}/>)
+  const select=screen.getByLabelText('默认时区') as HTMLSelectElement
+  await waitFor(()=>expect(select.value).toBe('UTC'))
+  const filter=screen.getByRole('searchbox',{name:'筛选时区'})
+  fireEvent.change(filter,{target:{value:'unknown-zone'}})
+  expect(select.value).toBe('UTC')
+  expect(select.options.length).toBe(1)
+  fireEvent.change(filter,{target:{value:'new york'}})
+  expect([...select.options].map(option=>option.value)).toEqual(['UTC','America/New_York'])
+  fireEvent.change(select,{target:{value:'America/New_York'}})
+  expect(select.value).toBe('America/New_York')
+  expect(select.options.length).toBeGreaterThan(100)
+})

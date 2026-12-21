@@ -1,3 +1,4 @@
+import { Select } from './Select'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { rpc } from './rpc'
@@ -99,16 +100,16 @@ function UsageFeedback({name, started}: {name: string; started(id:string):void})
     }),
     onSuccess: () => { void query.refetch() },
   })
-  return <details><summary>使用反馈 · 最近 {query.data?.samples.length ?? 0} 个读取此版本的 Run</summary>
+  return <details className="usage-feedback"><summary>使用反馈 · 最近 {query.data?.samples.length ?? 0} 个读取此版本的 Run</summary>
     <p>触发原因 · {query.data?.trigger.reasons.join('、') || '暂无'} · 上次处理 {query.data?.last_trigger.state || '无'}</p>
     <strong>自动评测 · {query.data?.automation.enabled ? '已启用' : '关闭'} · {query.data?.automation.transform || '仅已核验的记录'}</strong>
     <small>启用后可能立即将历史任务、文件及 MCP 回放结果发送给主模型并产生费用。每次最多 1600 次逻辑请求，每 24 小时最多自动启动 2 次。发布仍需复核。</small>
-    <select aria-label="验收规则" value={rule} onChange={e => setRule(e.target.value)}>
+    <label>验收规则<Select aria-label="验收规则" value={rule} onChange={e => setRule(e.target.value)}>
       <option value="">只使用逐条核验的结果</option><option value="upper">转大写</option><option value="lower">转小写</option>
       <option value="strip">去除首尾空白</option><option value="sorted_lines">逐行排序</option>
-    </select>
-    {rule && <><input placeholder="输入文件相对路径" value={input} onChange={e => setInput(e.target.value)}/>
-      <input placeholder="目标文件相对路径" value={output} onChange={e => setOutput(e.target.value)}/></>}
+    </Select></label>
+    {rule && <><label>输入文件<input placeholder="输入文件相对路径" value={input} onChange={e => setInput(e.target.value)}/></label>
+      <label>目标文件<input placeholder="目标文件相对路径" value={output} onChange={e => setOutput(e.target.value)}/></label></>}
     <button disabled={data.isPending} onClick={() => data.mutate({automation:{enabled:false,transform:rule,input_path:input,output_path:output}})}>保存规则并关闭自动运行</button>
     <button disabled={data.isPending} onClick={() => data.mutate({automation:{enabled:true,transform:rule,input_path:input,output_path:output}})}>保存并允许自动评测</button>
     <button disabled={data.isPending} onClick={() => data.mutate({})}>从历史 Run 构建预览</button>
@@ -127,10 +128,10 @@ function UsageFeedback({name, started}: {name: string; started(id:string):void})
         {gold.trim() ? <button disabled={data.isPending} onClick={() => data.mutate({run_id:run,correct:true})}>保存修正后的验收条件</button> :
           sample.status === 'completed' && <button disabled={data.isPending} onClick={() => data.mutate({run_id:run,confirmed:true})}>已核实此 Run 的输出，纳入评测</button>}
       </>}
-      <select disabled={rate.isPending} aria-label="标记使用效果" value={sample.label || ''} onChange={e => rate.mutate({run_id:sample.run_id,outcome:e.target.value})}>
+      <Select disabled={rate.isPending} aria-label="标记使用效果" value={sample.label || ''} onChange={e => rate.mutate({run_id:sample.run_id,outcome:e.target.value})}>
         <option disabled value="">标记使用效果</option><option value="helpful">有帮助</option><option value="wrong_result">结果错误</option>
         <option value="unnecessary_calls">冗余调用</option><option value="wrong_scope">场景不适用</option><option value="no_effect">没有明显影响</option>
-      </select>
+      </Select>
     </div>)}
     {(query.error || rate.error) && <p className="form-error">{String(query.error || rate.error)}</p>}
   </details>
@@ -213,25 +214,25 @@ export default function SkillExperiment({candidates, installed, refresh, labels}
     <h3>Skill 进化实验</h3>
     <p className="field-note">每轮只改一处指令，在开发集验证。定稿后，用未使用过的留出任务验收。小样本只作探索，发布前请核对逐题结果。</p>
     <div className="mini-form">
-      <select value={target} aria-label="实验起点" onChange={event => setTarget(event.target.value)}>
+      <label>实验起点<Select value={target} aria-label="实验起点" onChange={event => setTarget(event.target.value)}>
         <option value="">选择初稿或已启用的项目 Skill</option>
         {candidates.filter(c => c.status === 'approved').map(c => <option key={c.id} value={'candidate_id:' + c.id}>已审核初稿 · {c.name}</option>)}
         {installed.filter(s => s.enabled && s.scope === 'project').map(s => <option key={s.name} value={'name:' + s.name}>项目 · {s.name}</option>)}
-      </select>
+      </Select></label>
       {target.startsWith('name:') && <UsageFeedback key={target} name={target.slice(5)} started={id => {setSelected(id); void list.refetch()}}/>}
-      <select aria-label="手动评测环境" value={engine} onChange={e => setEngine(e.target.value)}>
+      <label>手动评测环境<Select aria-label="手动评测环境" value={engine} onChange={e => setEngine(e.target.value)}>
         <option value="runtime">本地 Runtime · 独立工作区</option><option value="docker">断网 Docker · 需 koreagent:rsi 镜像</option><option value="fixture">内存模拟</option>
-      </select>
+      </Select></label>
       <small>小样本示例用于试运行。发布要求至少 8 个留出任务、每题 2 次，并通过统计和成本检查。默认评估所有可重放修改组合。</small>
-      <textarea aria-label="评测集 JSON" value={suite} placeholder="粘贴脱敏的评测集 JSON，至少 2 个开发任务和 3 个留出任务" onChange={event => setSuite(event.target.value)}/>
+      <label>评测集 JSON<textarea aria-label="评测集 JSON" value={suite} placeholder="粘贴脱敏的评测集 JSON，至少 2 个开发任务和 3 个留出任务" onChange={event => setSuite(event.target.value)}/></label>
       <button disabled={!!suite} onClick={() => setSuite(example)}>填入文件与模拟 MCP 示例</button>
       <small>点击运行将向当前主模型发送 Skill、任务与模拟工具结果，可能产生费用。max_calls 限制逻辑调用次数，底层网络重试另计。</small>
       <button className="primary" disabled={start.isPending || !target || !suite.trim() || list.data?.some(x => x.status === 'running')} onClick={() => start.mutate()}>运行对照实验</button>
       {(start.error || list.error) && <p className="form-error">{String(start.error || list.error)}</p>}
-      <select aria-label="历史实验" value={selected} onChange={e => setSelected(e.target.value)}>
+      <label>历史实验<Select aria-label="历史实验" value={selected} onChange={e => setSelected(e.target.value)}>
         <option value="">查看实验记录</option>
         {list.data?.map(job => <option key={job.id} value={job.id}>{job.name} · {states[job.status]} · {job.id.slice(0,8)}</option>)}
-      </select>
+      </Select></label>
     </div>
     {selected && <Report key={selected} id={selected} labels={labels} refresh={refresh}/>}
   </section>

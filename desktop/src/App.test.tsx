@@ -379,3 +379,131 @@ it('切换快捷开头只保留最后一项，按选中的计划模式发送',as
     conversation_id:'new',mode:'plan',content
   }))
 })
+
+it('设置优先展示默认服务，切换时隔离草稿和密钥，仅提交所选服务',async()=>{
+  const providers=[
+    {provider:'openai',label:'OpenAI',model:'model-a'},
+    {provider:'qwen',label:'Qwen',model:'model-b'},
+  ]
+  const call=start(method=>method==='model_settings.get'?{default_provider:'qwen',providers}:undefined)
+  click('设置')
+  fireEvent.click(screen.getByText('模型与服务'))
+  fireEvent.change(await screen.findByDisplayValue('model-b'),{target:{value:'draft-b'}})
+  fireEvent.change(screen.getByLabelText('API Key'),{target:{value:'test-key-b'}})
+  fireEvent.click(screen.getByText('OpenAI'))
+  expect((screen.getByLabelText('API Key') as HTMLInputElement).value).toBe('')
+  fireEvent.change(screen.getByDisplayValue('model-a'),{target:{value:'draft-a'}})
+  fireEvent.click(screen.getByText('Qwen'))
+  expect(screen.getByDisplayValue('draft-b')).toBeTruthy()
+  expect(screen.getByDisplayValue('test-key-b')).toBeTruthy()
+  fireEvent.click(screen.getByText('保存并设为默认'))
+  await screen.findByText('已保存并设为默认')
+  expect(call).toHaveBeenCalledWith('model_settings.update',expect.objectContaining({
+    default_provider:'qwen',
+    providers:[expect.objectContaining({model:'model-a'}),expect.objectContaining({model:'draft-b',api_key:'test-key-b'})],
+  }))
+  expect(screen.queryByDisplayValue('test-key-b')).toBeNull()
+  fireEvent.click(screen.getByText('OpenAI'))
+  expect(screen.getByDisplayValue('draft-a')).toBeTruthy()
+})
+
+it('扩展配置预览隐藏环境变量值，切换知识页保留表单',async()=>{
+  const call=start()
+  click('设置')
+  fireEvent.click(screen.getByText('扩展与知识'))
+  fireEvent.click(screen.getByText('新建 MCP 服务'))
+  fireEvent.change(screen.getByLabelText('服务名称'),{target:{value:'test-server'}})
+  fireEvent.change(screen.getByLabelText('命令'),{target:{value:'example'}})
+  fireEvent.change(screen.getByLabelText('环境变量'),{target:{value:'TOKEN=sample=value'}})
+  const preview=screen.getByText('配置预览').closest('details')!
+  expect(preview.textContent).toContain('TOKEN')
+  expect(preview.textContent).not.toContain('sample')
+  fireEvent.click(screen.getByText('知识审核与实验'))
+  expect(await screen.findByText('Skill 进化实验')).toBeTruthy()
+  fireEvent.click(screen.getByText('新增 Wiki 候选'))
+  const title=screen.getAllByPlaceholderText('标题')[0]
+  fireEvent.change(title,{target:{value:'草稿标题'}})
+  fireEvent.click(screen.getByText('扩展管理'))
+  fireEvent.click(screen.getByText('知识审核与实验'))
+  expect(screen.getByDisplayValue('草稿标题')).toBeTruthy()
+  fireEvent.click(screen.getByText('扩展管理'))
+  expect(screen.getByDisplayValue('test-server')).toBeTruthy()
+  fireEvent.click(screen.getByText('添加 MCP'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('mcp.add',expect.objectContaining({
+    env:{TOKEN:'sample=value'},permission:'human_approval',
+  })))
+})
+
+it('知识实验按需加载，查看历史样本和预览不会启动评测',async()=>{
+  const call=start(method=>{
+    if(method==='extension.list')return {skills:[{scope:'project',name:'demo',enabled:true}]}
+    if(method==='skill_rsi.monitor')return {
+      samples:[{run_id:'r',status:'completed',diagnosis:[]}],trigger:{reasons:[]},
+      last_trigger:{},automation:{},version:1,hash:'hash',
+    }
+    if(method==='skill_rsi.dataset')return {ready:false,holdout:0}
+  })
+  click('设置')
+  fireEvent.click(screen.getByText('扩展与知识'))
+  expect(call.mock.calls.some(([m])=>m==='skill_rsi.history')).toBe(false)
+  fireEvent.click(screen.getByText('知识审核与实验'))
+  await screen.findByText('项目 · demo')
+  fireEvent.change(screen.getByLabelText('实验起点'),{target:{value:'name:demo'}})
+  fireEvent.click(await screen.findByText(/使用反馈 · 最近 1/))
+  fireEvent.change(screen.getByLabelText('验收规则'),{target:{value:'upper'}})
+  expect(screen.getByLabelText('输入文件')).toBeTruthy()
+  fireEvent.click(screen.getByText('核对原任务和输出'))
+  await screen.findByLabelText('人工修正的验收条件')
+  fireEvent.change(screen.getByLabelText('标记使用效果'),{target:{value:'helpful'}})
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('skill_rsi.monitor',expect.objectContaining({outcome:'helpful'})))
+  fireEvent.click(screen.getByText('从历史 Run 构建预览'))
+  await screen.findByText(/查看组题结果/)
+  expect(call.mock.calls.some(([m])=>m==='skill_rsi.start')).toBe(false)
+})
+
+it('桌面发送被拒绝时隐藏 IPC 原文，关闭提示后保留草稿与焦点',async()=>{
+  start(method=>{
+    if(method==='conversation.send')throw Error("Error invoking remote method 'timoa-desktop': Error: NOT_ALLOWED")
+  })
+  fireEvent.click(await screen.findByText('昨日对话'))
+  type('你好')
+  fireEvent.click(screen.getByText('发送'))
+  await screen.findByText('发送请求被拒绝')
+  expect(document.body.textContent).not.toMatch(/timoa-desktop|NOT_ALLOWED/)
+  click('关闭错误提示')
+  await waitFor(()=>expect(screen.queryByText('发送请求被拒绝')).toBeNull())
+  expect(input().value).toBe('你好')
+  expect(document.activeElement).toBe(input())
+})
+
+it('发送结果未知时先提示核对，隐藏服务端细节',async()=>{
+  start(method=>{
+    if(method==='conversation.send')throw Error('network error: private-marker')
+  })
+  fireEvent.click(await screen.findByText('昨日对话'))
+  type('你好')
+  fireEvent.click(screen.getByText('发送'))
+  await screen.findByText('暂时无法确认发送结果')
+  expect(document.body.textContent).not.toContain('private-marker')
+  expect(input().value).toBe('你好')
+})
+
+it('当前模型失败仍可下拉选择，支持手填，修改密钥后清除列表',async()=>{
+  const call=start(method=>method==='model_settings.test'
+    ? {model:'test',success:false,models:['alpha','beta']} : undefined)
+  click('设置')
+  fireEvent.click(screen.getByText('模型与服务'))
+  fireEvent.click(await screen.findByText('测试连接'))
+  await screen.findByRole('option',{name:'beta'})
+  const select=screen.getByLabelText('模型') as HTMLSelectElement
+  expect(select.value).toBe('test')
+  fireEvent.change(select,{target:{value:'beta'}})
+  expect(select.value).toBe('beta')
+  expect(call.mock.calls.some(([method])=>method==='model_settings.update')).toBe(false)
+  fireEvent.change(select,{target:{value:' '}})
+  fireEvent.change(screen.getByLabelText('模型'),{target:{value:'custom'}})
+  fireEvent.click(screen.getByText('从列表选择'))
+  fireEvent.change(screen.getByLabelText('API Key'),{target:{value:'new-key'}})
+  await waitFor(()=>expect(screen.queryByRole('option',{name:'beta'})).toBeNull())
+  expect(screen.getByDisplayValue('custom')).toBeTruthy()
+})

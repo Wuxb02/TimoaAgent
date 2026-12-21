@@ -13,7 +13,7 @@ export function AccessSettings(){
   const rules=useQuery({queryKey:['permissions'],queryFn:()=>call<Rule[]>('permissions.list')})
   const revoke=useMutation({mutationFn:(id:string)=>call('permissions.revoke',{id}),onSuccess:()=>rules.refetch()})
   return <section className="settings-section access-settings">
-    <h2><ShieldCheck size={18}/>已授权的工具</h2>
+    <h2><ShieldCheck size={18}/>已授权的工具{rules.data&&<span className="settings-badge">{rules.data.length}</span>}</h2>
     {!!rules.data?.length&&<p>撤销后，后续操作按剩余规则判断。已执行的操作不会撤回。</p>}
     {rules.isPending&&<p>正在读取…</p>}
     {rules.error&&<button onClick={()=>rules.refetch()}>授权读取失败，重试</button>}

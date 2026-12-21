@@ -98,7 +98,7 @@ async def test_desktop_access(api):
     auth = {"Authorization": "Bearer " + api.token}
     request = {"method": "reminder.list", "params": {}}
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-        for headers in [{}, {"Authorization": "Bearer wrong"}, {**auth, "Origin": "https://example.org"}]:
+        for headers in [{}, {**auth, "Origin": ""}, {"Authorization": "Bearer wrong"}, {**auth, "Origin": "https://example.org"}]:
             assert (await client.post("/desktop", headers=headers, json=request)).status_code == 403
         assert (await client.post("/desktop", headers=auth, json=request)).json()["result"]["items"] == []
         for name in ["delivery.claim", "conversation.send", "model_settings.get"]:
@@ -228,3 +228,104 @@ async def test_sensitive_tools_wait_before_effect(api, name, args):
             await task
         command.assert_not_called()
         network.assert_not_called()
+
+
+async def test_reminder_privacy_matrix(api, caplog, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    methods = {
+        "reminder.create", "reminder.list", "reminder.get", "reminder.cancel",
+        "reminder.health", "reminder.preferences.get", "reminder.preferences.update",
+        "notification.list", "notification.read", "notification.resolve", "inbox.watch",
+    }
+    assert methods.isdisjoint(api.app.methods())
+    server = FastAPI()
+    server.add_api_route("/desktop", api.endpoint, methods=["POST"])
+    token = {"Authorization": "Bearer " + api.token}
+    marker = secrets.token_hex(24)
+    body = f"<script>{marker}</script> $(echo {marker})"
+    form = dict(request_key="private", message=body, timezone="Asia/Shanghai",
+                run_at="2030-01-05T15:00:00+08:00")
+    model, broadcast = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(ModelClient, "complete", model)
+    monkeypatch.setattr(api.app, "broadcast", broadcast)
+    svc = api.app.reminders
+    svc.clock = lambda: 0
+    for host in ("192.0.2.1", "127.0.0.1"):
+        transport = httpx.ASGITransport(app=server, client=(host, 1234))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as client:
+            for method in methods:
+                payload = dict(method=method, params=form | {"role": "desktop"})
+                for headers in (
+                    {}, token | {"Origin": "null"},
+                    {"Authorization": "Bearer " + secrets.token_hex(32)},
+                ):
+                    response = await client.post("/desktop", headers=headers, json=payload)
+                    assert response.status_code == 403
+                if host != "127.0.0.1":
+                    response = await client.post("/desktop", headers=token, json=payload)
+                    assert response.status_code == 403
+            assert not await api.app.db.fetchall("SELECT * FROM reminders")
+            if host != "127.0.0.1":
+                continue
+
+            async def invoke(method, **params):
+                response = await client.post(
+                    "/desktop", headers=token, json=dict(method=method, params=params)
+                )
+                assert "error" not in response.json(), response.json().get("error")
+                return response.json()["result"]
+
+            item = await invoke("reminder.create", **form)
+            assert item["message"] == body
+            assert await invoke("reminder.get", id=item["id"]) == item
+            assert (await invoke("reminder.list"))["items"] == [item]
+            assert await invoke("inbox.watch") == svc.version
+            assert (await invoke("reminder.health"))["channel"] == "unconfigured"
+            await invoke("reminder.preferences.update", timezone="UTC")
+            assert await invoke("reminder.preferences.get") == {"timezone": "UTC", "preview": False}
+            extra = await invoke("reminder.create", **(form | {"request_key": "two"}))
+            await invoke("reminder.cancel", id=extra["id"])
+            svc.clock = lambda due=item["due_at"]: due
+            await svc.scan()
+            row, = (await invoke("notification.list"))["items"]
+            await invoke("notification.read", id=row["notification_id"])
+            await invoke("notification.resolve", id=row["notification_id"],
+                         action="acknowledge")
+    model.assert_not_called()
+    assert marker not in str(broadcast.call_args_list)
+    assert marker not in caplog.text and api.token not in caplog.text
+    for table in ("runs", "conversations", "events", "memories", "memory_inputs"):
+        assert not await api.app.db.fetchall(f"SELECT * FROM {table}")
+
+
+@pytest.mark.parametrize("state", ["pending", "running"])
+async def test_automation_overlap_during_scan_failure(api, state, monkeypatch):
+    from kore_next.util import dumps
+
+    app = api.app
+    monkeypatch.setattr("kore_next.application.now", lambda: "2030-01-01T00:00:00Z")
+    item = (await app.automation_create(dict(
+        title="计划", prompt="对照", kind="interval", interval_seconds=60,
+    )))["automation"]
+    await app.db.execute("ALTER TABLE notification_deliveries RENAME TO broken")
+    await asyncio.wait_for(app.reminder_task, 3)
+    assert app.reminders.stopped and not app.automation_task.done()
+
+    async def claim(stamp):
+        item["next_run_at"] = stamp
+        await app.db.execute(
+            "UPDATE automations SET data_json=?,next_run_at=? WHERE id=?",
+            (dumps(item), stamp, item["id"]),
+        )
+        return await app._claim_automation_occurrence(item["id"])
+
+    run = await claim("2029-12-31T23:58:00Z")
+    await app.db.execute("UPDATE runs SET status=? WHERE id=?", (state, run["id"]))
+    assert await claim("2029-12-31T23:59:00Z") is None
+    row = await app.db.fetchone("SELECT next_run_at FROM automations WHERE id=?", (item["id"],))
+    assert row[0] == "2030-01-01T00:01:00Z"
+    assert len(await app.db.fetchall("SELECT * FROM automation_occurrences")) == 1

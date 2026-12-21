@@ -22,6 +22,7 @@ from .computer_guard import ComputerStagnationGuard
 from .config import Settings
 from .context import ContextDecision, ContextManager
 from .database import Database
+from .direct_chat import DirectChat
 from .evidence import EvidenceStore
 from .mcp import McpManager, McpToolError
 from .memory import MemoryService
@@ -72,6 +73,7 @@ class Application:
         self.owner = Owner(self.settings.data_dir)
         self.db = Database(self.settings.database)
         self.reminders = Reminders(self.db)
+        self.direct = DirectChat(self)
         self.reminder_task = None
         self.secrets = SecretStore(self.settings.data_dir / "settings")
         self.mcp_manager = McpManager(self.settings.workspace_dir)
@@ -140,6 +142,7 @@ class Application:
         for item in await self.db.fetchall("SELECT id FROM approvals WHERE status='pending'"):
             await self._cancel_approval(item["id"])
         await self._restore_automation_runs()
+        await self.direct.restore()
         self.automation_task = asyncio.create_task(self._automation_loop())
         self.reminder_task = asyncio.create_task(self.reminders.run())
 
@@ -375,7 +378,12 @@ class Application:
         provider = str(config.get("provider") or self.settings.provider)
         saved = await self.db.get_json("model_settings", {})
         provider_config = next((p for p in saved.get("providers", []) if p.get("provider") == provider), {})
-        base_url = str(config.get("base_url") or provider_config.get("base_url") or self.settings.base_url)
+        base_url = (
+            config.get("base_url") or provider_config.get("base_url")
+            or (self.settings.base_url if provider == self.settings.provider else "")
+        )
+        if not base_url:
+            return {"success": False, "error": "请填写当前服务商的 Base URL。"}
         official_hosts = {
             "openai": {"api.openai.com"},
             "qwen": {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"},
@@ -397,17 +405,39 @@ class Application:
                     "error": "已保存的 API Key 仅能发送到提供商官方 HTTPS 端点；自定义地址测试请单独输入 Key。",
                 }
             config["api_key"] = self.secrets.get(provider) or (self.settings.api_key if provider == self.settings.provider else "")
+        if not config.get("api_key"):
+            return {"success": False, "error": "请先填写 API Key。"}
         config["base_url"] = base_url
+        config["provider"] = provider
         client = ModelClient(self.settings, config)
-        try:
-            await client.complete([{"role": "user", "content": "Reply with OK."}])
-            success = True
-        except (httpx.HTTPError, KeyError, ValueError):
-            success = False
+        model = config.get("model", self.settings.model)
+
+        async def discover() -> list[str]:
+            try:
+                return await client.list_models()
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError):
+                return []
+
+        async def verify() -> bool:
+            if not model:
+                return False
+            try:
+                # 在桌面端 30 秒 RPC 超时前返回已获取的模型列表。
+                async with asyncio.timeout(20):
+                    await client.complete([{"role": "user", "content": "Reply with OK."}])
+                return True
+            except (
+                httpx.HTTPError, httpx.InvalidURL, KeyError, ValueError,
+                RuntimeError, TimeoutError,
+            ):
+                return False
+
+        models, success = await asyncio.gather(discover(), verify())
         return {
             "success": success,
-            "provider": config.get("provider", self.settings.provider),
-            "model": config.get("model", self.settings.model),
+            "provider": provider,
+            "model": model,
+            "models": models,
             "duration_ms": round((asyncio.get_running_loop().time() - started) * 1000),
         }
 
@@ -454,6 +484,7 @@ class Application:
             inputs.setdefault(entry["message_id"], []).append({"id": entry["id"], "title": entry["title"]})
         messages = [
             {
+                "message_id": m["id"],
                 "role": m["role"],
                 **({"memory_inputs": inputs[m["id"]]} if m["id"] in inputs else {}),
                 "content": m["content"],
@@ -649,6 +680,8 @@ class Application:
         return event
 
     async def conversation_send(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "client_request_id" in params:
+            raise RpcFault(-32602, "Use authenticated desktop submission")
         cid, content = str(required(params, "conversation_id")), str(required(params, "content"))
         mode = str(params.get("mode", "normal"))
         if mode not in {"normal", "plan"}:
@@ -1478,6 +1511,11 @@ class Application:
         run = (await self.run_get(params))["run"]
         rows = await self.db.fetchall("SELECT data_json FROM events WHERE run_id=? ORDER BY sequence", (run["id"],))
         events = [loads(r["data_json"], {}) for r in rows]
+        if run.get("source") == "reminder":
+            events = [
+                {key: event[key] for key in ("event_id", "run_id", "type", "status") if key in event}
+                for event in events if event.get("type") == "restricted"
+            ]
         usage_summary = summarize_run_usage(events, self.run_budget)
         usage = usage_summary["main_agent"]
         model_event = next(

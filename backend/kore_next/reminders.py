@@ -5,20 +5,24 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
+from pathlib import Path
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError
 
 from .database import Database
+from .delivery import WINDOW, Delivery
 
-WINDOW = 3_600_000
+MAX_DUE = 253402300799999  # ISO 8601 四位年份的最后一毫秒
 DETAIL = """
 SELECT COALESCE(q.recurrence,'once') AS repeat,q.replaces_id,r.id,r.message,r.due_at,r.timezone,r.status,r.created_at,r.parent_id,
  r.error_code,n.id notification_id,n.created_at fired_at,n.read_at,
- n.resolution,n.resolved_at,d.state delivery,c.id child_id
+ n.resolution,n.resolved_at,d.state delivery,c.id child_id,l.reason delivery_error,COALESCE(l.attempts,0) attempts
 FROM reminders r
 LEFT JOIN reminder_rules q ON q.reminder_id=r.id
 LEFT JOIN notifications n ON n.reminder_id=r.id
 LEFT JOIN notification_deliveries d ON d.notification_id=n.id AND d.channel='desktop'
+LEFT JOIN delivery_leases l ON l.id=d.id
 LEFT JOIN reminders c ON c.parent_id=r.id
 """
 
@@ -48,12 +52,27 @@ def clean(text):
     return text
 
 
-def parse_time(raw, name):
+def zone_source():
+    for directory in TZPATH:
+        root = Path(directory)
+        if (root / "UTC").is_file():
+            for filename in ("tzdata.zi", "+VERSION"):
+                path = root / filename
+                if path.is_file():
+                    with path.open(encoding="utf-8") as stream:
+                        return f"{root} {stream.readline().strip()}"
+            return str(root)
+    return f"tzdata {version('tzdata')}"
+
+
+def parse_time(raw, name, *, replay=False):
     try:
         local = datetime.fromisoformat(raw)
         if not local.tzinfo or local.microsecond % 1000:
             raise ValueError
         instant = local.astimezone(UTC)
+        if replay:
+            return round(instant.timestamp() * 1000)
         back = instant.astimezone(zone(name))
         if back.isoformat() != local.isoformat():
             raise ValueError
@@ -70,6 +89,7 @@ async def one(conn, statement, args=()):
 class Reminders:
     def __init__(self, db: Database, clock=utc_ms):
         self.db = db
+        self.delivery = Delivery(self)
         self.clock = clock
         self.last_success = None
         self.last_tick = time.monotonic()
@@ -79,9 +99,12 @@ class Reminders:
         self.version = uid()
         self.changed = asyncio.Event()
         self.zone_errors = []
+        self.zone_source = zone_source()
+        self.missing_zones = False
 
     async def check_zones(self):
         names = {"UTC", "Asia/Shanghai", "America/New_York"}
+        required = names.copy()
         names.update(row[0] for row in await self.db.fetchall("SELECT DISTINCT timezone FROM reminders"))
         self.zone_errors = []
         for name in names:
@@ -89,6 +112,7 @@ class Reminders:
                 zone(name)
             except ValueError:
                 self.zone_errors.append(name)
+        self.missing_zones = bool(required.intersection(self.zone_errors))
 
     def invalidate(self):
         self.version = uid()
@@ -133,12 +157,31 @@ class Reminders:
         )
         await conn.execute("INSERT INTO reminder_rules VALUES(?,?,NULL)", (rid, repeat))
 
+    def check_writable(self):
+        if self.stopped or (
+            self.errors and self.last_error.startswith(
+                ("SQLITE_FULL", "SQLITE_READONLY", "SQLITE_IOERR")
+            )
+        ):
+            raise ValueError("STORAGE_UNAVAILABLE")
+
     async def call(self, method, params):
         if method == "reminder.health":
             return await self.health()
         if method == "reminder.preferences.get":
-            return {"timezone": await self.db.get_json("reminder_timezone")}
+            return {
+                "timezone": await self.db.get_json("reminder_timezone"),
+                "preview": await self.db.get_json("reminder_preview", False),
+            }
         if method == "reminder.preferences.update":
+            self.check_writable()
+            if "preview" in params:
+                preview = params["preview"]
+                if type(preview) is not bool or len(params) != 1:
+                    raise ValueError("INVALID_INPUT")
+                await self.db.set_json("reminder_preview", preview)
+                self.invalidate()
+                return {"preview": preview}
             name = zone(params.get("timezone")).key
             await self.db.set_json("reminder_timezone", name)
             self.invalidate()
@@ -150,6 +193,7 @@ class Reminders:
             if not row:
                 raise ValueError("NOT_FOUND")
             return dict(row)
+        self.check_writable()
         async with self.write() as (conn, stamp):
             if method == "reminder.create":
                 rid = await self.create(conn, stamp, params)
@@ -174,19 +218,23 @@ class Reminders:
                 raise ValueError("NOT_ALLOWED")
             return dict(await one(conn, DETAIL + " WHERE r.id=?", (rid,)))
 
-    async def create(self, conn, stamp, params):
+    async def create(self, conn, stamp, params, *, namespace="form"):
         key = params.get("request_key")
         if not isinstance(key, str) or not key.strip() or len(key) > 128:
             raise ValueError("INVALID_KEY")
         text = clean(params.get("message"))
         name = params.get("timezone")
-        due = parse_time(params.get("run_at"), name)
+        row = await one(conn, DETAIL + " WHERE r.request_key=?", (namespace + ":" + key,))
+        if self.missing_zones and not row:
+            raise ValueError("INVALID_TIMEZONE")
+        due = parse_time(
+            params.get("run_at"), name, replay=bool(row and self.missing_zones)
+        )
         repeat = params.get("repeat", "once")
         replace_id = params.get("replace_id")
         if repeat not in ("once", "daily", "weekly"):
             raise ValueError("INVALID_REPEAT")
         args = (text, due, name)
-        row = await one(conn, DETAIL + " WHERE r.request_key=?", ("form:" + key,))
         if row:
             if (row["message"], row["due_at"], row["timezone"], row["repeat"], row["replaces_id"]) != (*args, repeat, replace_id):
                 raise ValueError("REQUEST_CONFLICT")
@@ -200,7 +248,7 @@ class Reminders:
         rid = uid()
         await conn.execute(
             "INSERT INTO reminders(id,request_key,message,due_at,timezone,status,created_at) VALUES(?,?,?,?,?,'scheduled',?)",
-            (rid, "form:" + key, *args, stamp),
+            (rid, namespace + ":" + key, *args, stamp),
         )
         await conn.execute("INSERT INTO reminder_rules VALUES(?,?,?)", (rid, repeat, replace_id))
         return rid
@@ -224,7 +272,8 @@ class Reminders:
             raise ValueError("ALREADY_RESOLVED")
         await conn.execute("UPDATE notifications SET resolution=?,resolved_at=? WHERE id=?", (state, stamp, nid))
         await conn.execute(
-            "UPDATE notification_deliveries SET state='suppressed',updated_at=? WHERE notification_id=? AND state='pending'",
+            "UPDATE notification_deliveries SET state='suppressed',updated_at=? WHERE notification_id=? "
+            "AND state IN ('pending','claimed','retry_wait')",
             (stamp, nid),
         )
         if action == "snooze":
@@ -238,11 +287,17 @@ class Reminders:
     async def page(self, method, params):
         inbox = method == "notification.list"
         table = "n" if inbox else "r"
-        order = f"{table}.created_at,{table}.id"
+
         field = "n.resolution" if inbox else "r.status"
         status = params.get("status")
         limit = params.get("limit", 50)
-        if not isinstance(limit, int) or not 1 <= limit <= 100:
+        sort = params.get("sort", "created_at")
+        ascending = sort == "due_at" and not inbox and status == "scheduled"
+        if not ascending and sort != "created_at":
+            raise ValueError("INVALID_SORT")
+        column = "r.due_at" if ascending else f"{table}.created_at"
+        direction, operator = ("ASC", ">") if ascending else ("DESC", "<")
+        if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("INVALID_LIMIT")
         sql = DETAIL + f" WHERE {field} IS NOT NULL"
         args = []
@@ -256,19 +311,30 @@ class Reminders:
                 raise ValueError("INVALID_TIME")
             sql += " AND r.due_at >= ? AND r.due_at < ?"
             args.extend((start, end))
+        scope = [method, status, sort, params.get("due_from"), params.get("due_until")]
         cursor = params.get("cursor")
-        if cursor:
-            if cursor[:2] != [method, status] or len(cursor) != 4:
+        if cursor is not None:
+            if (
+                not isinstance(cursor, list)
+                or len(cursor) != 7
+                or cursor[:-2] != scope
+                or type(cursor[-2]) is not int
+                or not isinstance(cursor[-1], str)
+            ):
                 raise ValueError("INVALID_CURSOR")
-            sql += f" AND ({order}) < (?,?)"
-            args.extend(cursor[2:])
-        sql += f" ORDER BY {table}.created_at DESC,{table}.id DESC LIMIT ?"
+            sql += f" AND ({column},{table}.id) {operator} (?,?)"
+            args.extend(cursor[-2:])
+        sql += f" ORDER BY {column} {direction},{table}.id {direction} LIMIT ?"
         rows = await self.db.fetchall(sql, (*args, limit + 1))
         items = [dict(row) for row in rows[:limit]]
         after = None
         if len(rows) > limit:
             last = items[-1]
-            after = [method, status, last["fired_at" if inbox else "created_at"], last["notification_id" if inbox else "id"]]
+            after = [
+                *scope,
+                last["fired_at" if inbox else sort],
+                last["notification_id" if inbox else "id"],
+            ]
         return {"items": items, "cursor": after}
 
     async def scan(self):
@@ -284,24 +350,25 @@ class Reminders:
                     "OR (n.id IS NOT NULL AND d.id IS NULL) LIMIT 1",
                 )
                 if inconsistent:
-                    raise sqlite3.DatabaseError("INCONSISTENT_INBOX")
-            await conn.execute(
-                "UPDATE notification_deliveries SET state='expired',updated_at=? WHERE state='pending' AND notification_id IN "
-                "(SELECT n.id FROM notifications n JOIN reminders r ON r.id=n.reminder_id WHERE r.due_at<=?)",
-                (stamp, stamp - WINDOW),
-            )
+                    error = sqlite3.DatabaseError("INCONSISTENT_INBOX")
+                    error.sqlite_errorname = "INCONSISTENT_INBOX"
+                    raise error
+            await self.delivery.settle(conn, stamp)
             rows = await conn.execute_fetchall(
                 "SELECT r.*,q.recurrence FROM reminders r LEFT JOIN reminder_rules q ON q.reminder_id=r.id "
-                "WHERE status='scheduled' AND due_at<=? ORDER BY due_at,id LIMIT 50",
-                (stamp,),
+                "WHERE status='scheduled' AND (due_at<=? OR due_at>? "
+                "OR typeof(due_at)!='integer') ORDER BY due_at,id LIMIT 50",
+                (stamp, MAX_DUE),
             )
             for row in rows:
                 rid = row["id"]
                 try:
                     clean(row["message"])
+                    if not self.missing_zones:
+                        zone(row["timezone"])
                     if row["recurrence"] not in (None, "daily", "weekly", "once"):
                         raise ValueError("INVALID_REPEAT")
-                    if not isinstance(row["due_at"], int):
+                    if not isinstance(row["due_at"], int) or not 0 <= row["due_at"] <= MAX_DUE:
                         raise ValueError("INVALID_TIME")
                     await self.next_occurrence(conn, row, stamp)
                 except (OverflowError, ValueError) as exc:
@@ -321,36 +388,50 @@ class Reminders:
         return len(rows)
 
     async def run(self):
+        retries = 0
         while True:
             delay = 1
             try:
                 if await self.scan() == 50:
                     delay = 0
             except sqlite3.Error as exc:
-                self.last_error = getattr(exc, "sqlite_errorname", "SQLITE_ERROR")
+                code = getattr(exc, "sqlite_errorname", "SQLITE_ERROR")
+                if code.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) and retries < 2:
+                    retries += 1
+                    await asyncio.sleep(0.05 * retries)
+                    continue
+                self.last_error = code
                 self.errors += 1
                 self.invalidate()
-                if self.last_error in {"SQLITE_ERROR", "SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_SCHEMA"}:
+                if code.startswith((
+                    "SQLITE_ERROR", "SQLITE_CORRUPT", "SQLITE_NOTADB",
+                    "SQLITE_SCHEMA", "INCONSISTENT_INBOX",
+                )):
                     self.stopped = True
                     return
                 delay = min(30, 2 ** min(self.errors - 1, 5))
+            retries = 0
             await asyncio.sleep(delay)
 
     async def health(self):
-        state = "ok" if self.last_success else "starting"
-        if self.errors or time.monotonic() - self.last_tick > 5:
+        state = "ok" if self.last_success is not None else "starting"
+        if self.errors or time.monotonic() - self.last_tick >= 5:
             state = "error"
         data = dict(
             last_success_at=self.last_success,
             consecutive_errors=self.errors,
             stopped=self.stopped,
             last_error=self.last_error,
-            channel="unconfigured",
+            channel=self.delivery.channel,
+            channel_reason=self.delivery.reason,
+
             timezone_errors=self.zone_errors,
+            timezone_source=self.zone_source,
         )
         try:
             async with self.db.connect() as conn:
                 await conn.execute("BEGIN")
+                data["preview"] = bool(await one(conn, "SELECT 1 FROM kv WHERE key='reminder_preview' AND value_json='true'"))
                 stamp = self.clock()
                 count, first = await one(conn, "SELECT COUNT(*),MIN(due_at) FROM reminders WHERE status='scheduled' AND due_at<=?", (stamp,))
                 blocked, oldest = await one(conn, "SELECT COUNT(*),MIN(blocked_at) FROM reminders WHERE status='blocked'")

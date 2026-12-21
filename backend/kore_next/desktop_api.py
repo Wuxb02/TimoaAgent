@@ -38,7 +38,8 @@ class DesktopAPI:
         if (
             not request.client
             or request.client.host != "127.0.0.1"
-            or request.headers.get("origin")
+            or "origin" in request.headers
+            or len(request.headers.getlist("authorization")) != 1
             or not secrets.compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {self.token}".encode())
         ):
             raise HTTPException(403)
@@ -60,6 +61,21 @@ class DesktopAPI:
 
     async def dispatch(self, method, params):
         service = self.app.reminders
+        if method == "event.template":
+            row = await self.app.db.fetchone(
+                "SELECT e.type FROM events e JOIN runs r ON r.id=e.run_id "
+                "WHERE e.id=? AND e.type IN ('agent_completed','agent_failed') "
+                "AND julianday(e.event_time)>=julianday('now','-1 minute') "
+                "UNION ALL SELECT 'artifact' FROM artifacts a JOIN runs r "
+                "ON r.id=json_extract(a.data_json,'$.run_id') WHERE a.id=? "
+                "AND julianday(a.created_at)>=julianday('now','-1 minute')",
+                (params["id"], params["id"]),
+            )
+            if not row:
+                raise ValueError("NOT_ALLOWED")
+            return row[0]
+        if method.startswith("chat."):
+            return await self.app.direct.dispatch(method, params)
         if method == "inbox.watch":
             if params.get("version") == service.version:
                 try:

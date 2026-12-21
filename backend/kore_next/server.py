@@ -20,6 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__
 from .application import Application, RpcFault
 from .config import Settings
+from .delivery_socket import DeliverySocket
 from .desktop_api import DesktopAPI
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -61,6 +62,13 @@ def create_app(application: Application | None = None, desktop_dir: Path | None 
     """装配本地 HTTP、WebSocket 入口及 Application 生命周期。"""
     application = application or Application()
     desktop = DesktopAPI(application, desktop_dir) if desktop_dir and os.name=="posix" else None
+    delivery = None
+    if desktop:
+        delivery = DeliverySocket(application, desktop.file.with_suffix(".delivery"))
+    elif os.getenv("KORENEXT_DELIVERY_FILE"):
+        delivery = DeliverySocket(
+            application, Path(os.environ["KORENEXT_DELIVERY_FILE"]), mounted=True
+        )
     hub = Hub()
     application.broadcast = hub.broadcast
 
@@ -71,6 +79,8 @@ def create_app(application: Application | None = None, desktop_dir: Path | None 
         try:
             if desktop:
                 await desktop.register()
+            if delivery:
+                await delivery.register()
             yield
         finally:
             await application.close()
@@ -80,6 +90,8 @@ def create_app(application: Application | None = None, desktop_dir: Path | None 
     if application.settings.web_dir:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
+    if delivery:
+        app.add_api_websocket_route("/delivery", delivery.endpoint)
     if desktop:
         app.add_api_route("/desktop", desktop.endpoint, methods=["POST"], include_in_schema=False)
 

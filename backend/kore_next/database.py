@@ -140,11 +140,49 @@ CREATE TABLE IF NOT EXISTS notification_deliveries(
  UNIQUE(notification_id,channel)
 );
 CREATE INDEX IF NOT EXISTS delivery_state ON notification_deliveries(state,updated_at);
+CREATE TABLE IF NOT EXISTS delivery_leases(
+ id TEXT PRIMARY KEY REFERENCES notification_deliveries(id),
+ token TEXT NOT NULL, generation TEXT NOT NULL, boot TEXT NOT NULL,
+ deadline INTEGER NOT NULL, until_utc INTEGER NOT NULL,
+ attempts INTEGER NOT NULL, delay INTEGER NOT NULL, reason TEXT
+);
+CREATE TABLE IF NOT EXISTS delivery_attempts(
+ token TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES notification_deliveries(id),
+ generation TEXT NOT NULL, boot TEXT NOT NULL, authorized_at INTEGER NOT NULL,
+ tick INTEGER NOT NULL, report_id TEXT UNIQUE, outcome TEXT, error_code TEXT, result TEXT
+);
+CREATE INDEX IF NOT EXISTS attempt_tick ON delivery_attempts(boot,tick);
+CREATE TABLE IF NOT EXISTS chat_submissions(
+ run_id TEXT PRIMARY KEY REFERENCES runs(id),
+ conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ message_id INTEGER UNIQUE NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+ client_request_id TEXT NOT NULL, accepted_at INTEGER NOT NULL, timezone TEXT,
+ local_date TEXT, private_text TEXT, answer TEXT, plan_task_id TEXT,
+ UNIQUE(conversation_id,client_request_id)
+);
+CREATE TABLE IF NOT EXISTS reminder_intents(
+ intent_id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+ message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+ ordinal INTEGER NOT NULL DEFAULT 1, action TEXT NOT NULL,
+ args TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL,
+ result_id TEXT, authority TEXT, decided_at INTEGER, UNIQUE(message_id,ordinal)
+);
+CREATE TABLE IF NOT EXISTS reminder_operations(
+ run_id TEXT NOT NULL, call_id TEXT NOT NULL,
+ intent_id TEXT NOT NULL REFERENCES reminder_intents(intent_id),
+ version INTEGER NOT NULL, result_id TEXT, PRIMARY KEY(run_id,call_id)
+);
+CREATE TRIGGER IF NOT EXISTS detach_chat BEFORE DELETE ON chat_submissions BEGIN
+ UPDATE reminder_intents SET args='{}',state=CASE WHEN state IN ('pending','interrupted','sending')
+ THEN 'revoked' ELSE state END WHERE run_id=OLD.run_id;
+ UPDATE runs SET conversation_id=NULL,status=CASE WHEN status IN ('pending','running')
+ THEN 'cancelled' ELSE status END WHERE id=OLD.run_id AND source='reminder';
+END;
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 """
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 
 
 class Database:

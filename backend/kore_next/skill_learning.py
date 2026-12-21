@@ -27,7 +27,7 @@ class SkillLearningService:
         model: DistillationModel | None = None,
         existing_skills: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
-        if run.get("status") != "completed" or run.get("mode") == "plan":
+        if run.get("source") == "reminder" or run.get("status") != "completed" or run.get("mode") == "plan":
             return None
         processed_key = f"skill_learning_processed:{run['id']}"
         if await self.db.get_json(processed_key, False):
@@ -120,7 +120,7 @@ class SkillLearningService:
         """Catch up old completed runs in bounded batches; each run contributes once."""
         rows = await self.db.fetchall(
             "SELECT runs.* FROM runs LEFT JOIN kv ON kv.key='skill_learning_processed:' || runs.id "
-            "WHERE runs.status='completed' AND runs.mode!='plan' AND kv.key IS NULL "
+            "WHERE runs.status='completed' AND runs.source IS NOT 'reminder' AND runs.mode!='plan' AND kv.key IS NULL "
             "ORDER BY runs.created_at ASC LIMIT ?",
             (max(1, min(limit, 500)),),
         )
@@ -252,7 +252,7 @@ class SkillLearningService:
         if not run_ids:
             raise ValueError("Candidate has no source runs")
         for run_id in run_ids:
-            row = await self.db.fetchone("SELECT status FROM runs WHERE id=?", (str(run_id),))
+            row = await self.db.fetchone("SELECT status FROM runs WHERE id=? AND source IS NOT 'reminder'", (str(run_id),))
             if not row or row["status"] != "completed":
                 raise ValueError("Candidate source run is missing or incomplete")
         candidate["risk_flags"] = scan_knowledge(

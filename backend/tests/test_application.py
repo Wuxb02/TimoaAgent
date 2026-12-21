@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 
+import httpx
 import pytest
 
 from kore_next.agent import ModelReply
@@ -179,6 +180,53 @@ async def test_model_requests_are_durable_and_tool_activation_survives_checkpoin
     requests = [event for event in trace["events"] if event["type"] == "model_request"]
     assert len(requests) == 2
     assert requests[1]["request"]["messages"] == calls[1][0]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "qwen", "deepseek"])
+async def test_discover_models_without_working_default(app, monkeypatch, provider):
+    async def get(self, url, *, headers, params):
+        assert url == "https://example.invalid/v1/models"
+        if provider == "anthropic":
+            assert headers["x-api-key"] == "test-key"
+        else:
+            assert headers["Authorization"] == "Bearer test-key"
+        page = {"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}]}
+        if provider == "anthropic":
+            if params:
+                assert params == {"after_id": "b"}
+                page = {"data": [{"id": "c"}]}
+            else:
+                page.update(has_more=True, last_id="b")
+        return httpx.Response(200, json=page, request=httpx.Request("GET", url))
+
+    async def fail(*args):
+        raise RuntimeError("unknown model")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr("kore_next.application.ModelClient.complete", fail)
+    result = await app.model_settings_test({
+        "provider": provider, "model": "unknown", "api_key": "test-key",
+        "base_url": "https://example.invalid/v1/",
+    })
+    assert not result["success"]
+    assert result["models"] == (["a", "b", "c"] if provider == "anthropic" else ["a", "b"])
+
+
+async def test_model_list_unavailable_keeps_completion_result(app, monkeypatch):
+    async def get(*args, **kwargs):
+        raise httpx.ReadTimeout("timeout")
+
+    async def complete(*args):
+        return None
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr("kore_next.application.ModelClient.complete", complete)
+    result = await app.model_settings_test({
+        "provider": "openai", "model": "custom", "api_key": "test-key",
+        "base_url": "https://example.invalid/v1",
+    })
+    assert result["success"]
+    assert result["models"] == []
 
 
 async def test_model_test_never_sends_saved_key_to_custom_endpoint(app, monkeypatch):

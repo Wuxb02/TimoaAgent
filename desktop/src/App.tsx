@@ -1,3 +1,5 @@
+import { Select } from './Select'
+import { AcceptedChatError, DirectReminder, submitDirect, usePrivateTurns } from './DirectReminder'
 import { MemoryActions,MemorySwitch,TemporaryChat } from './Privacy'
 import { Inbox,ReminderForm,useInbox } from './Inbox'
 import { overviewRuns,pendingApprovals } from './overview'
@@ -46,13 +48,13 @@ function useHostEvents(pushToast:(message:string,tone:Toast['tone'])=>void){
       const kind=String(event?.type||'')
       invalidate(...queryKeysForAgentEvent(kind))
       if((kind==='agent_completed'||kind==='agent_failed')&&event.conversation_id)void query.invalidateQueries({queryKey:['conversation',event.conversation_id]})
-      if(kind==='agent_completed'){if(shouldNotify())void window.koreNext?.notify('TimoaAgent','任务已完成');pushToast('任务已完成','success')}
-      if(kind==='agent_failed'){if(shouldNotify())void window.koreNext?.notify('TimoaAgent','任务执行失败，请查看运行记录');pushToast('任务执行失败，请查看运行记录','danger')}
+      if(kind==='agent_completed'){if(shouldNotify())void window.koreNext?.notify(event.event_id);pushToast('任务已完成','success')}
+      if(kind==='agent_failed'){if(shouldNotify())void window.koreNext?.notify(event.event_id);pushToast('任务执行失败，请查看运行记录','danger')}
     })
     const run=rpc.on('run.status',()=>invalidate('runs'))
     const required=rpc.on('approval.required',(approval:any)=>{invalidate('approvals');if(approval?.ui_scope==='desktop'||approval?.tool_name?.startsWith('computer_'))window.koreNext?.showApproval()})
     const resolved=rpc.on('approval.resolved',()=>invalidate('approvals'))
-    const artifact=rpc.on('artifact.created',(item:any)=>{invalidate('artifacts');const message=`已生成交付物：${item?.title||'未命名'}`;if(shouldNotify())void window.koreNext?.notify('TimoaAgent',message);pushToast(message,'success')})
+    const artifact=rpc.on('artifact.created',(item:any)=>{invalidate('artifacts');const message=`已生成交付物：${item?.title||'未命名'}`;if(shouldNotify())void window.koreNext?.notify(item.id);pushToast(message,'success')})
     const conversationUpdated=rpc.on('conversation.updated',(item:any)=>{invalidate('conversations');if(item?.conversation_id)query.invalidateQueries({queryKey:['conversation',item.conversation_id]})})
     return()=>{agent();run();required();resolved();artifact();conversationUpdated()}
   },[pushToast,query])
@@ -66,7 +68,19 @@ function AppContent(){
   const [view,setView]=useState<View>('chat');const [status,setStatus]=useState(rpc.status);const [palette,setPalette]=useState(false);const [hadConnection,setHadConnection]=useState(false);const [toasts,setToasts]=useState<Toast[]>([]);const [focusedConversationId,setFocusedConversationId]=useState<string|null>(null);const [focusedRunId,setFocusedRunId]=useState<string|null>(null);const [requestedMode,setRequestedMode]=useState<'normal'|'plan'|null>(null)
   const pushToast=useCallback((message:string,tone:Toast['tone'])=>{const id=Date.now()+Math.random();setToasts(items=>[...items.slice(-3),{id,message,tone}]);window.setTimeout(()=>setToasts(items=>items.filter(item=>item.id!==id)),5000)},[])
   useHostEvents(pushToast)
+  const directClient=useQueryClient()
   useInbox()
+  useEffect(()=>{
+    if(status!=='connected'||!window.koreNext?.sendChat)return
+    void window.koreNext.desktop<number>('chat.pending').then(count=>{
+      if(count)void directClient.invalidateQueries()
+    }).catch(()=>pushToast('未决对话尚未确认，请检查桌面服务。','danger'))
+  },[status])
+  const [target,setTarget]=useState<string>()
+  useEffect(()=>window.koreNext?.onReminder?.(id=>{
+    setTarget(id)
+    setView('automations')
+  }),[])
   const [drafts,setDrafts] = useState(new Map<string,string>())
   const updateDraft = useCallback((id:string, text:string, sent?:string) => {
     setDrafts(previous => {
@@ -119,7 +133,7 @@ function AppContent(){
   ]:[]
   useEffect(()=>{rpc.onStatus=value=>{setStatus(value);if(value==='connected'){setHadConnection(true);void client.invalidateQueries()}};rpc.connect();return()=>{rpc.onStatus=undefined}},[])
   useEffect(()=>{const key=(event:KeyboardEvent)=>{if(document.querySelector('[role="alertdialog"],.modal[role=dialog]'))return;if(preview){if(event.key==='Escape')setPreview(null);return}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();setPalette(value=>!value)}if(event.key==='Escape')setPalette(false)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[preview])
-  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat queued={queued} open={setView} key={focusedConversationId} input={drafts.get(focusedConversationId || "") || ""} updateDraft={updateDraft} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><button ref={closePreview} onClick={()=>setPreview(null)}>关闭详情</button><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
+  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat queued={queued} open={setView} key={focusedConversationId} input={drafts.get(focusedConversationId || "") || ""} updateDraft={updateDraft} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations target={target} clear={()=>setTarget(undefined)}/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><button ref={closePreview} onClick={()=>setPreview(null)}>关闭详情</button><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
 }
 
 function CommandPalette({commands,close}:{commands:Command[];close():void}){const [term,setTerm]=useState('');const [focused,setFocused]=useState(0);const input=useRef<HTMLInputElement>(null);const previousFocus=useRef<HTMLElement|null>(document.activeElement as HTMLElement|null);useEffect(()=>{input.current?.focus();return()=>previousFocus.current?.focus()},[]);const items=commands.filter(item=>`${item.label} ${item.hint}`.toLowerCase().includes(term.trim().toLowerCase()));useEffect(()=>setFocused(0),[term]);const execute=(item:Command)=>{item.run();close()};const key=(event:React.KeyboardEvent)=>{if(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229)return;if(event.key==='ArrowDown'){event.preventDefault();setFocused(value=>(value+1)%Math.max(1,items.length))}else if(event.key==='ArrowUp'){event.preventDefault();setFocused(value=>(value-1+items.length)%Math.max(1,items.length))}else if(event.key==='Enter'&&items[focused]){event.preventDefault();execute(items[focused])}else if(event.key==='Escape'){event.preventDefault();close()}else if(event.key==='Tab'){const controls=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('input,button'));const first=controls[0],last=controls.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}}};return <div className="modal-back" onMouseDown={event=>{if(event.target===event.currentTarget)close()}}><section className="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title" onKeyDown={key}><h2 id="command-title">操作面板</h2><label className="search-field"><Search size={16}/><input ref={input} value={term} onChange={e=>setTerm(e.target.value)} placeholder="搜索页面或操作" aria-label="搜索页面或操作"/></label><div role="listbox">{items.map((item,index)=><button role="option" aria-selected={focused===index} key={item.id} className={focused===index?'active':''} onMouseEnter={()=>setFocused(index)} onClick={()=>execute(item)}><Zap size={17}/><span>{item.label}</span><small>{item.hint}</small></button>)}{items.length===0&&<p className="palette-empty">没有匹配的操作</p>}</div><footer><span>↑ ↓ 选择</span><span>Enter 执行</span></footer><button className="close-palette" aria-label="关闭" onClick={close}><X size={16}/></button></section></div>}
@@ -149,6 +163,50 @@ function Welcome({ choose, disabled }: { choose(text:string):void; disabled:bool
   </div>
 }
 
+function chatFailure(error:Error,creating:boolean):[string,string,boolean?]{
+  if(creating)return ['未能创建对话','请检查本机服务连接后重试。']
+  if(error instanceof AcceptedChatError){
+    const titles={unknown:'暂时无法获取回复',failed:'任务执行失败',interrupted:'任务已中断'}
+    return [titles[error.state],'消息已提交。请先查看任务记录，避免重复执行。']
+  }
+  // 只匹配已知错误码，不向界面透传 IPC 包装、路径或服务端原文。
+  const code=error.message.trim().split(/:\s*/).pop()
+  switch(code){
+    case 'NOT_ALLOWED':
+      return ['发送请求被拒绝','请先复制草稿，再重新打开桌面应用。如果仍无法发送，请检查本机服务。']
+    case 'INVALID_PAIRING':
+    case 'UNSAFE_PAIRING':
+      return ['无法验证本机服务','请检查桌面应用与本机服务的配对配置。',false]
+    case 'NOT_FOUND':
+      return ['找不到这条对话','请检查对话是否已删除，或复制草稿后新建对话。',false]
+    case 'INVALID_INPUT':
+      return ['消息格式有误','请检查消息内容和运行模式后再发送。']
+    case 'REQUEST_IN_PROGRESS':
+      return ['上一条消息仍在提交','请等待提交结束，避免重复发送。',false]
+    case 'REQUEST_CONFLICT':
+    case 'INVALID_PENDING':
+      return ['上次提交未能核对','请先检查对话和任务记录，避免重复发送。',false]
+    case 'STORAGE_UNAVAILABLE':
+      return ['本机存储暂不可用','请检查磁盘空间和写入权限，再核对对话记录。']
+    default:
+      return ['暂时无法确认发送结果','请检查连接，并先查看对话记录，避免重复发送。']
+  }
+}
+
+function ChatFailure({error,creating,disabled,retry,dismiss,openRun}:{
+  error:Error;creating:boolean;disabled:boolean;retry:()=>void;dismiss:()=>void;openRun:(id:string)=>void
+}){
+  const [title,hint,canRetry=true]=chatFailure(error,creating)
+  return <div className="chat-failure" role="alert">
+    <XCircle size={17} aria-hidden="true"/>
+    <div><strong>{title}</strong><span>{hint}</span></div>
+    {error instanceof AcceptedChatError
+      ?<button onClick={()=>openRun(error.runId)}>查看任务</button>
+      :canRetry&&<button disabled={disabled} onClick={retry}>{creating?'重新创建':'重新发送当前草稿'}</button>}
+    <button aria-label="关闭错误提示" className="icon" onClick={dismiss}><X size={15}/></button>
+  </div>
+}
+
 function Chat({queued,open,input,updateDraft,selectConversation,initialConversationId,requestedMode,onOpenRun}:{queued:React.MutableRefObject<{id:string;text:string;mode:'normal'|'plan'}|null>;open(page:'approvals'|'automations'):void;input:string;updateDraft(id:string,text:string,sent?:string):void;selectConversation(id:string|null):void;initialConversationId:string|null;requestedMode:'normal'|'plan'|null;onOpenRun(id:string):void}){
   const confirmAction=useConfirmAction()
   const qc=useQueryClient();const selected = initialConversationId || ''
@@ -174,10 +232,13 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   const rename=useMutation({mutationFn:(title:string)=>rpc.call('conversation.rename',{conversation_id:selected,title}),onSuccess:()=>{setRenaming(false);qc.invalidateQueries({queryKey:['conversation',selected]});qc.invalidateQueries({queryKey:['conversations']})}})
   const approvals=useQuery(pendingApprovals)
   const sending=useIsMutating({mutationKey:['send',selected]})>0
-  const send=useMutation({mutationKey:['send',selected],mutationFn:({id,text,execution=mode}:{id:string;text:string;execution?:"normal"|"plan"})=>rpc.call<any>('conversation.send',{conversation_id:id,content:text,mode:execution}),onMutate:()=>{setLive({runId:'',content:'',reasoning:'',tools:[],toolActivity:[],status:'starting'});setPlanTaskId(null)},onSuccess:async (result,{id,text})=>{
+  const send=useMutation({mutationKey:['send',selected],mutationFn:({id,text,execution=mode}:{id:string;text:string;execution?:"normal"|"plan"})=>{
+    const params={conversation_id:id,content:text,mode:execution}
+    return window.koreNext?.sendChat?submitDirect(params):rpc.call<any>('conversation.send',params)
+  },onMutate:()=>{setLive({runId:'',content:'',reasoning:'',tools:[],toolActivity:[],status:'starting'});setPlanTaskId(null)},onSuccess:async (result,{id,text})=>{
     updateDraft(id,'',text)
     if(selected===id)setPlanTaskId(result.plan_task_id||null)
-    await Promise.all([qc.invalidateQueries({queryKey:['conversation',id]}),qc.invalidateQueries({queryKey:['conversations']}),qc.invalidateQueries({queryKey:['tasks',id]}),qc.invalidateQueries({queryKey:['artifacts',id]})]);setLive(null)},onError:(_error,{id})=>{setLive(null);void qc.invalidateQueries({queryKey:['runs',id]});void qc.invalidateQueries({queryKey:['conversation',id]})}})
+    await Promise.all([qc.invalidateQueries({queryKey:['private-turns',id]}),qc.invalidateQueries({queryKey:['conversation',id]}),qc.invalidateQueries({queryKey:['conversations']}),qc.invalidateQueries({queryKey:['tasks',id]}),qc.invalidateQueries({queryKey:['artifacts',id]})]);setLive(null)},onError:(_error,{id})=>{setLive(null);void qc.invalidateQueries({queryKey:['runs',id]});void qc.invalidateQueries({queryKey:['conversation',id]})}})
   useEffect(()=>rpc.on('agent.event',(event:any)=>{if(event?.conversation_id===selected)setLive(previous=>reduceAgentEvent(previous,event))}),[selected])
   const runIds = new Set(runs.data?.map(run => run.id))
   if (live?.runId) runIds.add(live.runId)
@@ -194,6 +255,7 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   const editMessage=useCallback((text:string)=>{updateDraft(selected,text);editor.current?.focus()},[selected,updateDraft])
   const [historyLimit,setHistoryLimit]=useState(60)
   const previousBottom=useRef<number|null>(null)
+  const turns=usePrivateTurns(selected)
   const messages=detail.data?.messages||[]
   const start=Math.max(0,messages.length-historyLimit)
   useLayoutEffect(()=>{
@@ -220,7 +282,7 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   const submit=()=>{
     const text=input.trim()
     if(!text||busy||locked.current)return
-    if(window.koreNext?.desktop&&mode==='normal'&&(/^(?:提醒我|提醒\s|设(?:置)?提醒)/.test(text)||/^(?:今天|明天|后天|每天|每周一).*提醒我/.test(text))){
+    if(window.koreNext?.desktop&&mode==='normal'&&(!window.koreNext.sendChat||/^(每天|每周)/.test(text))&&(/^(?:提醒我|提醒\s|设(?:置)?提醒)/.test(text)||/^(?:今天|明天|后天|每天|每周一).*提醒我/.test(text))){
       setReminder(text)
       return
     }
@@ -250,9 +312,9 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   return <div className="chat-layout">
 
 
-    <section className="workspace">{temporary&&<TemporaryChat close={()=>setTemporary(false)}/>}{reminder&&<div className="modal-back"><div className="modal" role="dialog" aria-label="确认提醒"><button onClick={()=>setReminder("")}>返回对话</button><ReminderForm phrase={reminder} done={()=>{updateDraft(selected,"",reminder);setReminder("");open("automations")}}/></div></div>}{[rename,remove,interrupt,decidePlan].map((op,i)=>op.error&&<ErrorBox key={i} error={op.error}/>)}{create.error&&<ErrorBox error={create.error}/>}
+    <section className="workspace">{temporary&&<TemporaryChat close={()=>setTemporary(false)}/>}{reminder&&<div className="modal-back"><div className="modal" role="dialog" aria-label="确认提醒"><button onClick={()=>setReminder("")}>返回对话</button><ReminderForm phrase={reminder} done={()=>{updateDraft(selected,"",reminder);setReminder("");open("automations")}}/></div></div>}{[rename,remove,interrupt,decidePlan].map((op,i)=>op.error&&<ErrorBox key={i} error={op.error}/>)}
       {selected&&detail.isSuccess&&(messages.length>0||detail.data.conversation.title!=='新对话')&&(
-        <header className="workspace-head"><div>{renaming?<RenameForm initial={detail.data?.conversation.title||''} save={value=>rename.mutate(value)} cancel={()=>setRenaming(false)}/>:<><h2>{detail.data?.conversation.title||'会话'}</h2><small>{sending?'助手正在工作':`${tasks.data?.filter(item=>['active','blocked'].includes(item.status)).length||0} 个持续任务`}</small></>}</div><div className="row-actions"><button className="icon" aria-label="重命名会话" title="重命名" onClick={()=>setRenaming(true)}><Pencil size={15}/></button><button className="icon danger" aria-label="删除会话" title="删除会话" onClick={()=>{void confirmAction({title:'删除这个会话？',message:'会话及其消息将被删除，此操作无法撤销。',confirmLabel:'删除会话',destructive:true}).then(yes=>{if(yes)remove.mutate(selected)})}}><Trash2 size={16}/></button></div></header>
+        <header className="workspace-head"><div>{renaming?<RenameForm initial={detail.data?.conversation.title||''} save={value=>rename.mutate(value)} cancel={()=>setRenaming(false)}/>:<><h2>{detail.data?.conversation.title||'会话'}</h2><small>{sending?'助手正在工作':`${tasks.data?.filter(item=>['active','blocked'].includes(item.status)).length||0} 个持续任务`}</small></>}</div><div className="row-actions"><button className="icon" aria-label="重命名会话" title="重命名" onClick={()=>setRenaming(true)}><Pencil size={15}/></button><button className="icon danger" aria-label="删除会话" title="删除会话" onClick={()=>{void confirmAction({title:'删除这个会话？',message:'会话及其消息将被删除，已创建的提醒仍会按时入箱。此操作无法撤销。',confirmLabel:'删除会话',destructive:true}).then(yes=>{if(yes)remove.mutate(selected)})}}><Trash2 size={16}/></button></div></header>
       )}
       {showWelcome?<div className="messages home-messages">
 
@@ -271,9 +333,18 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
         follow.current=false
         previousBottom.current=node.scrollHeight-node.scrollTop
         setHistoryLimit(n=>n+60)
-      }}>加载更早的消息（剩余 {start} 条）</button>}{messages.slice(start).map((message,index)=><MessageBubble key={start+index} message={message} edit={editMessage} disabled={!!input.trim()}/> )}</>:sending?null:<Welcome disabled={!!input.trim()} choose={text=>{updateDraft(selected,text);editor.current?.focus()}}/>}{live&&!(live.status==='completed'&&messages.at(-1)?.role==='assistant'&&messages.at(-1)?.content===live.content)&&<LiveRun live={live}/>} {plan.data?.status==='pending'&&<PlanDecision task={plan.data} pending={decidePlan.isPending} decide={accepted=>decidePlan.mutate(accepted)}/>} {artifacts.data?.map(item=><ArtifactInline key={item.id} artifact={item}/>)}</div>
-      {pendingApproval&&<InlineApproval key={pendingApproval.id} approval={pendingApproval} pending={approval.isPending} decide={(yes,scope)=>approval.mutate({id:pendingApproval.id,yes,scope})}/>} {approval.error&&<ErrorBox error={approval.error}/>}{send.error&&<div role="alert" className="chat-query-error">{send.error.message} · 请核对是否已送达。<button disabled={busy||!input.trim()} onClick={submit}>重新发送当前草稿</button></div>} {recover.error&&<ErrorBox error={recover.error}/>}
-      </>}<div className="composer"><textarea readOnly={create.isPending} ref={editor} value={input} onChange={e=>updateDraft(selected,e.target.value)} onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}}} placeholder="说说你的需求，或粘贴需要整理的内容…" aria-label="消息内容"/><div className="composer-row">
+      }}>加载更早的消息（剩余 {start} 条）</button>}{messages.slice(start).map((message,index)=>{
+        const turn=turns.data?.find(t=>t.message_id===message.message_id)
+        return turn?<DirectReminder key={turn.run_id+'-'+turn.version} turn={turn}/>:<MessageBubble key={start+index} message={message} edit={editMessage} disabled={!!input.trim()}/>
+      })}</>:sending?null:<Welcome disabled={!!input.trim()} choose={text=>{updateDraft(selected,text);editor.current?.focus()}}/>}{live&&!(live.status==='completed'&&messages.at(-1)?.role==='assistant'&&messages.at(-1)?.content===live.content)&&<LiveRun live={live}/>} {plan.data?.status==='pending'&&<PlanDecision task={plan.data} pending={decidePlan.isPending} decide={accepted=>decidePlan.mutate(accepted)}/>} {artifacts.data?.map(item=><ArtifactInline key={item.id} artifact={item}/>)}</div>
+      {pendingApproval&&<InlineApproval key={pendingApproval.id} approval={pendingApproval} pending={approval.isPending} decide={(yes,scope)=>approval.mutate({id:pendingApproval.id,yes,scope})}/>} {approval.error&&<ErrorBox error={approval.error}/>} {recover.error&&<ErrorBox error={recover.error}/>}
+      </>}<div className="composer">
+        {(send.error||create.error)&&<ChatFailure
+          error={send.error??create.error!} creating={!!create.error}
+          disabled={busy||!input.trim()} retry={submit} openRun={onOpenRun}
+          dismiss={()=>{send.reset();create.reset();editor.current?.focus()}}
+        />}
+        <textarea readOnly={create.isPending} ref={editor} value={input} onChange={e=>updateDraft(selected,e.target.value)} onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}}} placeholder="说说你的需求，或粘贴需要整理的内容…" aria-label="消息内容"/><div className="composer-row">
         <div className="mode-switch" role="group" aria-label="运行模式">
           <button aria-pressed={mode==='normal'} onClick={()=>setMode('normal')}><Zap size={15}/>执行模式</button>
           <button aria-pressed={mode==='plan'} onClick={()=>setMode('plan')}><CheckCircle2 size={15}/>计划模式</button>
@@ -297,11 +368,14 @@ function RenameForm({initial,save,cancel}:{initial:string;save(value:string):voi
 const MessageBubble=memo(function MessageBubble({message,edit,disabled}:{message:Message;edit(text:string):void;disabled:boolean}){const [copied,setCopied]=useState("复制");return <article className={`message ${message.role}`}><div className="avatar">{message.role==='user'?'你':message.role==='assistant'?'T':'工具'}</div><div className="message-body">{message.name&&<small>{message.name}</small>}{message.reasoning&&<details><summary>思考过程</summary><pre>{message.reasoning}</pre></details>}<ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content?.replace(/\[memory:([0-9a-f]{32})\]/g,(tag,id)=>message.memory_citations?.some(m=>m.id===id)?'〔记忆〕':tag)||''}</ReactMarkdown>{!!message.memory_citations?.length&&<details><summary>回答明确引用的记忆</summary>{message.memory_citations.map(m=><p key={m.id}>{m.title} · {m.id}</p>)}</details>}{!!message.memory_inputs?.length&&<details><summary>本次提供给模型的记忆</summary>{message.memory_inputs.map(m=><p key={m.id}>{m.title}</p>)}</details>}{message.content&&<div className="message-tools"><button onClick={()=>navigator.clipboard.writeText(message.content!).then(()=>setCopied("已复制"),()=>setCopied("复制失败"))}>{copied}</button>{message.role==='user'&&<button disabled={disabled} onClick={()=>edit(message.content!)}>重新编辑</button>}</div>}</div></article>})
 function LiveRun({live}:{live:LiveRunState}){if(['completed','failed','interrupted'].includes(live.status)&&!live.content&&!live.reasoning&&!live.toolActivity.length)return null;return <article className="message assistant live-message"><div className="avatar">T</div><div className="message-body">{live.reasoning&&<details><summary>正在推理</summary><pre>{live.reasoning}</pre></details>}{live.content?<ReactMarkdown remarkPlugins={[remarkGfm]}>{live.content}</ReactMarkdown>:['starting','running'].includes(live.status)?<div className="thinking"><span/><span/><span/> 正在组织下一步</div>:null}{live.budgetStatus&&<div className="budget-notice">运行预算：{live.budgetStatus}</div>}{live.toolActivity.length>0&&<div className="tool-activity">{live.toolActivity.map(tool=><div key={tool.id}><Status value={tool.status}/><span>{tool.name}</span>{tool.summary&&<small>{tool.summary}</small>}</div>)}</div>}</div></article>}
 function ArtifactInline({artifact}:{artifact:Artifact}){return <article className="artifact-inline"><FileOutput size={18}/><div><strong>{artifact.title}</strong><small>{artifact.description||artifact.filename||'Agent 交付物'}</small></div>{artifact.kind==='file'?<a className="button" href={artifactContentUrl(artifact.id)}>下载</a>:<button onClick={()=>artifact.source_url&&openUrl(artifact.source_url)}>打开</button>}</article>}
-function InlineApproval({approval,pending,decide}:{approval:Approval;pending:boolean;decide(yes:boolean,scope:PermissionScope):void}){const [scope,setScope]=useState<PermissionScope>('once');return <section className="inline-approval" role="alert"><div><strong>等待允许：{approvalTitle(approval)}</strong><p>{approval.reason}</p><p>{approvalImpact(approval.tool_name)}</p><details><summary>核对操作参数</summary><pre>{JSON.stringify(approval.arguments,null,2)}</pre></details><small>记住授权仅适用于工具和完整参数都相同的操作；换一个命令或内容需要重新审批。</small></div><div><select value={scope} onChange={e=>setScope(e.target.value as PermissionScope)} aria-label="允许范围">{(approval.available_scopes||['once']).map(item=><option value={item} key={item}>{permissionScopeLabel(item)}</option>)}</select><button disabled={pending} onClick={()=>decide(false,'once')}>拒绝</button><button className="primary" disabled={pending} onClick={()=>decide(true,scope)}>允许</button></div></section>}
+function InlineApproval({approval,pending,decide}:{approval:Approval;pending:boolean;decide(yes:boolean,scope:PermissionScope):void}){const [scope,setScope]=useState<PermissionScope>('once');return <section className="inline-approval" role="alert"><div><strong>等待允许：{approvalTitle(approval)}</strong><p>{approval.reason}</p><p>{approvalImpact(approval.tool_name)}</p><details><summary>核对操作参数</summary><pre>{JSON.stringify(approval.arguments,null,2)}</pre></details><small>记住授权仅适用于工具和完整参数都相同的操作；换一个命令或内容需要重新审批。</small></div><div><Select value={scope} onChange={e=>setScope(e.target.value as PermissionScope)} aria-label="允许范围">{(approval.available_scopes||['once']).map(item=><option value={item} key={item}>{permissionScopeLabel(item)}</option>)}</Select><button disabled={pending} onClick={()=>decide(false,'once')}>拒绝</button><button className="primary" disabled={pending} onClick={()=>decide(true,scope)}>允许</button></div></section>}
 function PlanDecision({task,pending,decide}:{task:Task;pending:boolean;decide(accepted:boolean):void}){return <section className="plan-decision"><header><div><strong>{task.title}</strong><small>计划需要确认后才会进入执行状态</small></div><Status value={task.status}/></header><ol>{task.steps.map(step=><li key={step.id}><span>{step.title}</span>{step.description&&<small>{step.description}</small>}</li>)}</ol>{task.status==='pending'&&<footer><button disabled={pending} onClick={()=>decide(false)}>退回计划</button><button className="primary" disabled={pending} onClick={()=>decide(true)}>接受计划</button></footer>}</section>}
 
 
-function Automations(){const confirmAction=useConfirmAction();const query=useQuery({queryKey:['automations'],queryFn:()=>rpc.call<{automations:Automation[]}>('automation.list',{}).then(x=>x.automations),refetchInterval:30000});const [open,setOpen]=useState(false);const action=useMutation({mutationFn:({method,id}:{method:string;id:string})=>rpc.call(method,{automation_id:id}),onSuccess:()=>query.refetch()});return <Page title="提醒与日程" subtitle="提醒只发送通知，定时任务会在指定时间调用助手。" actions={<button className="primary" onClick={()=>setOpen(true)}><Plus size={15}/>新建定时任务</button>}>{action.error&&<ErrorBox error={action.error}/>}{window.koreNext?.desktop?<Inbox/>:<p>请在本机桌面端使用提醒收件箱。</p>}<h2 className="schedule-heading"><Clock3 size={18}/>定时任务</h2>{open&&<AutomationForm close={()=>setOpen(false)} done={()=>{setOpen(false);query.refetch()}}/>}<div className="card-grid">{query.data?.map(item=><article className="card" key={item.id}><div className="card-head"><Clock3/><Status value={item.status}/></div><h3>{item.title}</h3><p>{item.prompt}</p><dl><dt>计划</dt><dd>{scheduleLabel(item)}</dd><dt>时区</dt><dd>{item.schedule.timezone}</dd><dt>下次运行</dt><dd>{item.next_run_at?new Date(item.next_run_at).toLocaleString():'—'}</dd><dt>上次运行</dt><dd>{item.last_run_at?new Date(item.last_run_at).toLocaleString():'尚未运行'}</dd></dl><div className="card-actions">{item.status==='active'?<button disabled={action.isPending} onClick={()=>action.mutate({method:'automation.pause',id:item.id})}>暂停</button>:item.status==='paused'?<button disabled={action.isPending} onClick={()=>action.mutate({method:'automation.resume',id:item.id})}>恢复</button>:null}{['active','paused'].includes(item.status)&&<button disabled={action.isPending} className="danger" onClick={()=>{void confirmAction({title:`取消“${item.title}”？`,message:'这项自动化将停止后续触发，已经创建的运行不受影响。',confirmLabel:'取消自动化',destructive:true}).then(yes=>{if(yes)action.mutate({method:'automation.cancel',id:item.id})})}}>取消</button>}</div></article>)}</div>{query.isLoading&&<Busy/>}{query.error&&<ErrorBox error={query.error}/>} {query.isSuccess&&!query.data?.length&&<Empty icon={Clock3} title="暂无定时任务" hint="试试定时整理每周待办，或在会前生成准备清单。"/>}</Page>}
+function Automations({target,clear}:{target?:string;clear:()=>void}){const confirmAction=useConfirmAction();const query=useQuery({queryKey:['automations'],queryFn:()=>rpc.call<{automations:Automation[]}>('automation.list',{}).then(x=>x.automations),refetchInterval:30000});const [open,setOpen]=useState(false);const action=useMutation({mutationFn:({method,id}:{method:string;id:string})=>rpc.call(method,{automation_id:id}),onSuccess:()=>query.refetch()});return <Page title="提醒与日程" subtitle="提醒只发送通知，定时任务会在指定时间调用助手。">{action.error&&<ErrorBox error={action.error}/>}{window.koreNext?.desktop?<Inbox target={target} clear={clear}/>:<p>请在本机桌面端使用提醒收件箱。</p>}<div className="schedule-bar">
+    <h2 className="schedule-heading"><Clock3 size={18}/>定时任务</h2>
+    <button onClick={()=>setOpen(true)}><Plus size={15}/>新建定时任务</button>
+  </div>{open&&<AutomationForm close={()=>setOpen(false)} done={()=>{setOpen(false);query.refetch()}}/>}<div className="card-grid">{query.data?.map(item=><article className="card" key={item.id}><div className="card-head"><Clock3/><Status value={item.status}/></div><h3>{item.title}</h3><p>{item.prompt}</p><dl><dt>计划</dt><dd>{scheduleLabel(item)}</dd><dt>时区</dt><dd>{item.schedule.timezone}</dd><dt>下次运行</dt><dd>{item.next_run_at?new Date(item.next_run_at).toLocaleString():'—'}</dd><dt>上次运行</dt><dd>{item.last_run_at?new Date(item.last_run_at).toLocaleString():'尚未运行'}</dd></dl><div className="card-actions">{item.status==='active'?<button disabled={action.isPending} onClick={()=>action.mutate({method:'automation.pause',id:item.id})}>暂停</button>:item.status==='paused'?<button disabled={action.isPending} onClick={()=>action.mutate({method:'automation.resume',id:item.id})}>恢复</button>:null}{['active','paused'].includes(item.status)&&<button disabled={action.isPending} className="danger" onClick={()=>{void confirmAction({title:`取消“${item.title}”？`,message:'这项自动化将停止后续触发，已经创建的运行不受影响。',confirmLabel:'取消自动化',destructive:true}).then(yes=>{if(yes)action.mutate({method:'automation.cancel',id:item.id})})}}>取消</button>}</div></article>)}</div>{query.isLoading&&<Busy/>}{query.error&&<ErrorBox error={query.error}/>} {query.isSuccess&&!open&&!query.data?.length&&<Empty icon={Clock3} title="暂无定时任务" hint="试试定时整理每周待办，或在会前生成准备清单。"/>}</Page>}
 function scheduleLabel(item:Automation){if(item.schedule.kind==='once')return`一次 · ${item.schedule.run_at?new Date(item.schedule.run_at).toLocaleString():'未设置'}`;if(item.schedule.kind==='interval')return`每 ${item.schedule.interval_seconds} 秒`;return`Cron ${item.schedule.cron_expr}`}
 function AutomationForm({close,done}:{close():void;done():void}){const [form,setForm]=useState({title:'',prompt:'',kind:'once',clock:'09:00',run_at:'',interval_seconds:'3600',cron_expr:'0 9 * * *',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Shanghai'});const title=useRef<HTMLInputElement>(null);useEffect(()=>{title.current?.focus();const esc=(event:KeyboardEvent)=>{if(document.querySelector('[role="alertdialog"]'))return;if(event.key==='Escape')close()};window.addEventListener('keydown',esc);return()=>window.removeEventListener('keydown',esc)},[close]);const confirmAction=useConfirmAction()
 const [phrase,setPhrase]=useState('')
@@ -323,7 +397,7 @@ if(await confirmAction({title:'确认安排“'+form.title+'”？',message:rule
   setProblem('')
 }}>填入下方表单</button>
 {problem&&<p role="alert">{problem}</p>}
-<label>标题<input value={form.title} onChange={e=>setForm({...form,title:e.target.value})} required/></label><label>任务<textarea value={form.prompt} onChange={e=>setForm({...form,prompt:e.target.value})} required/></label><label>类型<select value={form.kind} onChange={e=>setForm({...form,kind:e.target.value})}><option value="once">一次</option><option value="interval">间隔</option><option value="daily">每天</option><option value="weekly">每周一</option><option value="cron">高级 · Cron</option></select></label>{['daily','weekly'].includes(form.kind)&&<label>执行时间<input type="time" required value={form.clock} onChange={e=>setForm({...form,clock:e.target.value})}/></label>}{form.kind==='once'&&<label>运行时间<input type="datetime-local" value={form.run_at} onChange={e=>setForm({...form,run_at:e.target.value})} required/></label>}{form.kind==='interval'&&<label>间隔秒数<input type="number" min="1" value={form.interval_seconds} onChange={e=>setForm({...form,interval_seconds:e.target.value})} required/></label>}{form.kind==='cron'&&<label>Cron 表达式<input value={form.cron_expr} onChange={e=>setForm({...form,cron_expr:e.target.value})} required/></label>}<p>本地时区 · {form.timezone}</p><div className="modal-actions"><button type="button" onClick={close}>取消</button><button className="primary" type="submit" disabled={mutation.isPending}>{mutation.isPending?'创建中':'创建'}</button></div>{mutation.error&&<ErrorBox error={mutation.error}/>}</form></div>}
+<label>标题<input value={form.title} onChange={e=>setForm({...form,title:e.target.value})} required/></label><label>任务<textarea value={form.prompt} onChange={e=>setForm({...form,prompt:e.target.value})} required/></label><label>类型<Select value={form.kind} onChange={e=>setForm({...form,kind:e.target.value})}><option value="once">一次</option><option value="interval">间隔</option><option value="daily">每天</option><option value="weekly">每周一</option><option value="cron">高级 · Cron</option></Select></label>{['daily','weekly'].includes(form.kind)&&<label>执行时间<input type="time" required value={form.clock} onChange={e=>setForm({...form,clock:e.target.value})}/></label>}{form.kind==='once'&&<label>运行时间<input type="datetime-local" value={form.run_at} onChange={e=>setForm({...form,run_at:e.target.value})} required/></label>}{form.kind==='interval'&&<label>间隔秒数<input type="number" min="1" value={form.interval_seconds} onChange={e=>setForm({...form,interval_seconds:e.target.value})} required/></label>}{form.kind==='cron'&&<label>Cron 表达式<input value={form.cron_expr} onChange={e=>setForm({...form,cron_expr:e.target.value})} required/></label>}<p>本地时区 · {form.timezone}</p><div className="modal-actions"><button type="button" onClick={close}>取消</button><button className="primary" type="submit" disabled={mutation.isPending}>{mutation.isPending?'创建中':'创建'}</button></div>{mutation.error&&<ErrorBox error={mutation.error}/>}</form></div>}
 
 function Approvals(){
   const [history,setHistory]=useState(false)
@@ -337,7 +411,7 @@ function Approvals(){
       <button aria-pressed={history} onClick={()=>{setHistory(true);setPermission(null)}}>审批历史</button>
     </nav>
     {action.error&&<ErrorBox error={action.error}/>}<div className="stack">{source.error&&<button onClick={()=>source.refetch()}>审批加载失败，重试</button>}
-    {items.map(item=><article className="approval" key={item.id}><div><div className="approval-heading"><Status value={item.status}/><code>{item.tool_name}</code></div><h3>{approvalTitle(item)}</h3><p>{item.reason}</p><p>{approvalImpact(item.tool_name)}</p><small>{item.run_id?"任务 "+item.run_id.slice(0,8):item.conversation_id?"会话 "+item.conversation_id.slice(0,8):"归属未知，请先核实"} · {new Date(item.created_at).toLocaleString()}{item.resolution_scope?` · ${permissionScopeLabel(item.resolution_scope)}`:''}</small><dl className="approval-facts">{approvalFacts(item.arguments).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl><details><summary>查看原始参数</summary><pre>{JSON.stringify(item.arguments,null,2)}</pre></details></div>{item.status==='pending'&&<div className="approval-actions"><select value={scopeFor(item.id)} onChange={e=>setPermission({id:item.id,scope:e.target.value as PermissionScope})} aria-label="允许范围">{(item.available_scopes||['once']).map(scope=><option value={scope} key={scope}>{permissionScopeLabel(scope)}</option>)}</select><button className="danger" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:false,scope:'once'})}><XCircle size={15}/>拒绝</button><button className="primary" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:true,scope:scopeFor(item.id)})}><CheckCircle2 size={15}/>允许</button></div>}</article>)}</div>
+    {items.map(item=><article className="approval" key={item.id}><div><div className="approval-heading"><Status value={item.status}/><code>{item.tool_name}</code></div><h3>{approvalTitle(item)}</h3><p>{item.reason}</p><p>{approvalImpact(item.tool_name)}</p><small>{item.run_id?"任务 "+item.run_id.slice(0,8):item.conversation_id?"会话 "+item.conversation_id.slice(0,8):"归属未知，请先核实"} · {new Date(item.created_at).toLocaleString()}{item.resolution_scope?` · ${permissionScopeLabel(item.resolution_scope)}`:''}</small><dl className="approval-facts">{approvalFacts(item.arguments).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl><details><summary>查看原始参数</summary><pre>{JSON.stringify(item.arguments,null,2)}</pre></details></div>{item.status==='pending'&&<div className="approval-actions"><Select value={scopeFor(item.id)} onChange={e=>setPermission({id:item.id,scope:e.target.value as PermissionScope})} aria-label="允许范围">{(item.available_scopes||['once']).map(scope=><option value={scope} key={scope}>{permissionScopeLabel(scope)}</option>)}</Select><button className="danger" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:false,scope:'once'})}><XCircle size={15}/>拒绝</button><button className="primary" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:true,scope:scopeFor(item.id)})}><CheckCircle2 size={15}/>允许</button></div>}</article>)}</div>
     {source.isPending&&<Busy/>}
     {source.isSuccess&&!items.length&&<Empty icon={ShieldCheck} title={history?'暂无审批历史':'没有审批请求'}
       hint={history?'已处理的请求会显示在这里。':'需要确认的工具操作会出现在这里。'}/>}
@@ -419,16 +493,16 @@ if(query.error)return <button onClick={()=>query.refetch()}>记忆读取失败�
               </button>
             )}
           </div>
-          <label>本机分类 <select value={category} onChange={e=>setCategory(e.target.value)}>
+          <label>本机分类 <Select value={category} onChange={e=>setCategory(e.target.value)}>
             <option value="">全部</option>{options}
-          </select></label>
+          </Select></label>
         </div>
 
-        <div className="stack">{memories.map(item=><article className="memory-card" key={item.id}><Status value={item.status}/><h3>{item.title}</h3><p>{item.summary}</p><label>分类 <select value={groups[item.id]||'未分类'} onChange={e=>{
+        <div className="stack">{memories.map(item=><article className="memory-card" key={item.id}><Status value={item.status}/><h3>{item.title}</h3><p>{item.summary}</p><label>分类 <Select value={groups[item.id]||'未分类'} onChange={e=>{
   const next={...groups,[item.id]:e.target.value}
   localStorage.setItem('timoa-memory-groups',JSON.stringify(next))
   setGroups(next)
-}}>{options}</select></label><div>来源 · {item.source_type==='run'&&item.source_ref?<button onClick={()=>openRun(item.source_ref!)}>查看来源任务与会话</button>:item.source_ref||'未记录'}</div><small>访问 {item.access_count} 次 · 修订 {item.revision} · {new Date(item.updated_at).toLocaleString()}</small>{window.koreNext?.desktop&&<MemoryActions item={item}/>}{tab==='active'&&<MemoryRevision item={item}/>}</article>)}</div>{!memories.length&&<Empty icon={Brain} title={category?'该分类暂无记忆':tab==='active'?'没有活跃记忆':'没有归档记忆'} hint={category?'试试其他分类，或选择「全部」。':tab==='active'?'任务结束后，助手可能会记下你的偏好和长期目标。':'归档后的记忆会显示在这里。'}/>}
+}}>{options}</Select></label><div>来源 · {item.source_type==='run'&&item.source_ref?<button onClick={()=>openRun(item.source_ref!)}>查看来源任务与会话</button>:item.source_ref||'未记录'}</div><small>访问 {item.access_count} 次 · 修订 {item.revision} · {new Date(item.updated_at).toLocaleString()}</small>{window.koreNext?.desktop&&<MemoryActions item={item}/>}{tab==='active'&&<MemoryRevision item={item}/>}</article>)}</div>{!memories.length&&<Empty icon={Brain} title={category?'该分类暂无记忆':tab==='active'?'没有活跃记忆':'没有归档记忆'} hint={category?'试试其他分类，或选择「全部」。':tab==='active'?'任务结束后，助手可能会记下你的偏好和长期目标。':'归档后的记忆会显示在这里。'}/>}
       </section>
       <section>
         <div className="memory-title"><h2><Clock3 size={18}/>持续任务</h2></div>

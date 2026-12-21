@@ -1,3 +1,4 @@
+import { Select } from './Select'
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { rpc } from './rpc'
@@ -43,7 +44,7 @@ function Review({ item, kind, refresh }: { item: any; kind: 'wiki'|'memory'|'ski
     </> : null}
     {['candidate', 'observing', 'ready', 'active', 'approved', 'promoted'].includes(item.status) && <>
       <input value={reason} onChange={event => setReason(event.target.value)} placeholder="隔离原因" aria-label="隔离原因"/>
-      <button disabled={!reason.trim() || quarantine.isPending} onClick={() => quarantine.mutate()}>隔离</button>
+      <button className="danger" disabled={!reason.trim() || quarantine.isPending} onClick={() => quarantine.mutate()}>隔离</button>
     </>}
     {(approve.error || quarantine.error) && <p className="form-error">{String(approve.error || quarantine.error)}</p>}
   </details>
@@ -103,38 +104,61 @@ export default function KnowledgeGovernance({ skills, installedSkills, refreshSk
     onSuccess: () => { setMemoryDraft({ id: '', title: '', summary: '', content: '', source_ref: '', applicability: 'user' }); memory.refetch() },
   })
   const refresh = () => { void wiki.refetch(); void memory.refetch(); refreshSkills() }
-  return <><h2>知识审核</h2><p className="field-note">候选内容只会在人工核对后进入运行上下文。自动检查只能提示明显风险，来源和事实仍需人工判断。</p>
-    <div className="extension-columns"><div><h3>项目 Wiki</h3>
+  const specs=tasks.data?.filter(task=>['active','blocked','pending'].includes(task.status))
+  return <div className="governance"><p className="field-note">候选内容只会在人工核对后进入运行上下文。自动检查只能提示明显风险，来源和事实仍需人工判断。</p>
+    <div className="extension-columns">
+    <section className="settings-section"><h2>项目 Wiki</h2>
+      {wiki.isError&&<button onClick={()=>wiki.refetch()}>重新加载 Wiki</button>}
+      {wiki.data?.length===0&&<p className="field-note">尚无项目知识。</p>}
+      <details key={draft.supersedes_id} className="add-extension" open={!!draft.supersedes_id}><summary>{draft.supersedes_id?'修订项目知识':'新增 Wiki 候选'}</summary>
       <div className="mini-form">
-        <input placeholder="标题" value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })}/>
-        <input placeholder="摘要" value={draft.summary} onChange={event => setDraft({ ...draft, summary: event.target.value })}/>
-        <textarea placeholder="项目事实或经验" value={draft.content} onChange={event => setDraft({ ...draft, content: event.target.value })}/>
-        <select value={draft.source_type} onChange={event => setDraft({ ...draft, source_type: event.target.value })}><option value="manual">人工记录</option><option value="file">仓库文件</option><option value="run">任务运行</option></select>
-        <input placeholder="来源路径或 Run ID" value={draft.source_ref} onChange={event => setDraft({ ...draft, source_ref: event.target.value })}/>
-        <input placeholder="适用范围，例如 backend API" value={draft.applicability} onChange={event => setDraft({ ...draft, applicability: event.target.value })}/>
+        <label>标题<input placeholder="标题" value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })}/></label>
+        <label>摘要<input placeholder="摘要" value={draft.summary} onChange={event => setDraft({ ...draft, summary: event.target.value })}/></label>
+        <label>项目事实或经验<textarea placeholder="项目事实或经验" value={draft.content} onChange={event => setDraft({ ...draft, content: event.target.value })}/></label>
+        <label>来源类型<Select value={draft.source_type} onChange={event => setDraft({ ...draft, source_type: event.target.value })}><option value="manual">人工记录</option><option value="file">仓库文件</option><option value="run">任务运行</option></Select></label>
+        <label>来源路径或 Run ID<input placeholder="来源路径或 Run ID" value={draft.source_ref} onChange={event => setDraft({ ...draft, source_ref: event.target.value })}/></label>
+        <label>适用范围<input placeholder="适用范围，例如 backend API" value={draft.applicability} onChange={event => setDraft({ ...draft, applicability: event.target.value })}/></label>
         {draft.supersedes_id && <small>正在修订 {draft.supersedes_id}</small>}
         <button disabled={!draft.title || !draft.summary || !draft.content || !draft.source_ref || !draft.applicability || propose.isPending} onClick={() => propose.mutate()}>提交候选</button>
         {propose.error && <p className="form-error">{String(propose.error)}</p>}
       </div>
+      </details>
       {wiki.data?.map(item => <div key={item.id}><Review item={item} kind="wiki" refresh={refresh}/>{item.status === 'active' || item.status === 'quarantined' ? <button onClick={() => setDraft({ title: item.title, summary: item.summary, content: item.content, source_type: item.source_type, source_ref: item.source_ref, applicability: item.applicability, supersedes_id: item.id })}>修订为新版本</button> : null}</div>)}
-    </div><div><h3>长期记忆</h3>
+    </section>
+    <section className="settings-section"><h2>长期记忆</h2>
+      {memory.isError&&<button onClick={()=>memory.refetch()}>重新加载记忆</button>}
+      {memory.data&&![memory.data.active,memory.data.candidates,memory.data.quarantined].some(group=>group?.length)&&<p className="field-note">暂无可审核的记忆。</p>}
+      <details key={memoryDraft.id} className="add-extension" open={!!memoryDraft.id}><summary>{memoryDraft.id?'修订长期记忆':'新增记忆候选'}</summary>
       <div className="mini-form">
         {memoryDraft.id && <small>正在修订 {memoryDraft.id}</small>}
-        <input placeholder="标题" value={memoryDraft.title} onChange={event => setMemoryDraft({ ...memoryDraft, title: event.target.value })}/>
-        <input placeholder="摘要" value={memoryDraft.summary} onChange={event => setMemoryDraft({ ...memoryDraft, summary: event.target.value })}/>
-        <textarea placeholder="长期事实或偏好" value={memoryDraft.content} onChange={event => setMemoryDraft({ ...memoryDraft, content: event.target.value })}/>
-        <input placeholder="来源，例如用户明确说明" value={memoryDraft.source_ref} onChange={event => setMemoryDraft({ ...memoryDraft, source_ref: event.target.value })}/>
-        <input placeholder="适用范围" value={memoryDraft.applicability} onChange={event => setMemoryDraft({ ...memoryDraft, applicability: event.target.value })}/>
+        <label>标题<input placeholder="标题" value={memoryDraft.title} onChange={event => setMemoryDraft({ ...memoryDraft, title: event.target.value })}/></label>
+        <label>摘要<input placeholder="摘要" value={memoryDraft.summary} onChange={event => setMemoryDraft({ ...memoryDraft, summary: event.target.value })}/></label>
+        <label>长期事实或偏好<textarea placeholder="长期事实或偏好" value={memoryDraft.content} onChange={event => setMemoryDraft({ ...memoryDraft, content: event.target.value })}/></label>
+        <label>来源<input placeholder="来源，例如用户明确说明" value={memoryDraft.source_ref} onChange={event => setMemoryDraft({ ...memoryDraft, source_ref: event.target.value })}/></label>
+        <label>适用范围<input placeholder="适用范围" value={memoryDraft.applicability} onChange={event => setMemoryDraft({ ...memoryDraft, applicability: event.target.value })}/></label>
         <button disabled={!memoryDraft.title || !memoryDraft.summary || !memoryDraft.content || !memoryDraft.source_ref || proposeMemory.isPending} onClick={() => proposeMemory.mutate()}>提交记忆候选</button>
         {proposeMemory.error && <p className="form-error">{String(proposeMemory.error)}</p>}
       </div>
+      </details>
       {memory.data?.candidates?.map((item: any) => <Review item={item} kind="memory" refresh={refresh} key={item.id}/>)}
       {[...(memory.data?.active || []), ...(memory.data?.quarantined || [])].map((item: any) => <div key={item.id}><Review item={item} kind="memory" refresh={refresh}/><button onClick={() => setMemoryDraft({ id: item.id, title: item.title, summary: item.summary, content: item.content, source_ref: 'user_revision', applicability: item.applicability || 'user' })}>修订为新版本</button></div>)}
-      <h3>Skill 候选</h3>
+    </section>
+    <section className="settings-section"><h2>Skill 候选</h2>
+      {!skills.length&&<p className="field-note">暂无待审核的技能。</p>}
       {skills.map(item => <Review key={item.id} item={item} kind="skill" refresh={refresh}/>)}
+    </section>
+    <section className="settings-section"><h2>Skill 版本</h2>
+      {!installedSkills.length&&<p className="field-note">安装技能后可在这里查看历史版本。</p>}
+      {installedSkills.map((skill: any) => <SkillVersions key={`${skill.scope}:${skill.name}`} skill={skill} refresh={refreshSkills}/>)}
+    </section>
+    </div>
+    <section className="settings-section"><h2>任务 Spec</h2>
+      {tasks.isError&&<button onClick={()=>tasks.refetch()}>重新加载任务</button>}
+      {specs?.length===0&&<p className="field-note">暂无可修订的任务规格。</p>}
+      {specs?.map(task => <TaskSpecEditor key={`${task.id}:${task.spec_revision}`} task={task} refresh={() => tasks.refetch()}/>)}
+    </section>
+    <section className="settings-section">
       <SkillExperiment candidates={skills} installed={installedSkills} refresh={refreshSkills} labels={checkLabels}/>
-      <h3>Skill 版本</h3>{installedSkills.map((skill: any) => <SkillVersions key={`${skill.scope}:${skill.name}`} skill={skill} refresh={refreshSkills}/>)}
-    </div></div>
-    <h3>任务 Spec</h3>{tasks.data?.filter(task => ['active', 'blocked', 'pending'].includes(task.status)).map(task => <TaskSpecEditor key={`${task.id}:${task.spec_revision}`} task={task} refresh={() => tasks.refetch()}/>)}
-  </>
+    </section>
+  </div>
 }

@@ -368,6 +368,37 @@ class ModelClient:
         self.settings = settings
         self.config = model_config or {}
 
+    async def list_models(self) -> list[str]:
+        key, _, base_url = self._credentials()
+        anthropic = self.config.get("provider") == "anthropic"
+        headers = (
+            {"x-api-key": key, "anthropic-version": "2023-06-01"}
+            if anthropic else {"Authorization": f"Bearer {key}"}
+        )
+        models: set[str] = set()
+        cursors: set[str] = set()
+        params: dict[str, str] = {}
+        async with asyncio.timeout(10), httpx.AsyncClient() as client:
+            while True:
+                response = await client.get(
+                    f"{base_url}/models", headers=headers, params=params
+                )
+                response.raise_for_status()
+                page = response.json()
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    raise ValueError("Invalid model list")
+                for item in page["data"]:
+                    name = item.get("id") if isinstance(item, dict) else None
+                    if isinstance(name, str) and name.strip():
+                        models.add(name.strip())
+                if not page.get("has_more"):
+                    return sorted(models)
+                cursor = page.get("last_id")
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise ValueError("Invalid model cursor")
+                cursors.add(cursor)
+                params = {"after_id" if anthropic else "after": cursor}
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -982,6 +1013,17 @@ class ToolExecutor:
         self.services = services
         self.sandbox = SandboxSupervisor(settings.workspace_dir)
         self.activated_tools: set[str] = set()
+
+    @staticmethod
+    async def direct_reminder(service, conn, run, message_id, call_id, action, arguments):
+        """只有 Host 能绑定直接消息，不接收模型声明的身份或审批。"""
+        if run["source"] != "reminder" or not message_id or not call_id:
+            raise ValueError("NOT_ALLOWED")
+        if run["mode"] == "plan" and action in {"reminder_create", "reminder_cancel"}:
+            raise ValueError("NOT_ALLOWED")
+        return await service.propose(
+            conn, run["id"], message_id, call_id, action, arguments
+        )
 
     def tool_definitions(self, mode: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         available = builtin_tool_definitions(mode)

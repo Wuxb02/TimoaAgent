@@ -153,7 +153,8 @@ class SandboxSupervisor:
     def _seatbelt_profile(self, *, filesystem: str, network: str) -> Path:
         workspace = str(self.workspace).replace('"', '\\"')
         rules = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)", "(allow mach-lookup)"]
-        rules.append('(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/Library"))')
+        rules.append('(import "dyld-support.sb")')
+        rules.append('(allow file-read* file-map-executable (subpath "/bin") (subpath "/System") (subpath "/usr") (subpath "/Library"))')
         rules.append(f'(allow file-read* (subpath "{workspace}"))')
         if filesystem == "workspace":
             rules.append(f'(allow file-write* (subpath "{workspace}"))')

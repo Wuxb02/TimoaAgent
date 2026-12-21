@@ -20,7 +20,8 @@ async function test(){
   const errors=[]
   win.webContents.on('console-message',(_,level,message)=>{if(level>=3)errors.push(message.slice(0,120))})
   ipcMain.handle('set-theme',()=>{})
-  ipcMain.handle('notify',()=>{})
+  let notifications=0
+  ipcMain.handle('notify',()=>{notifications++})
   attachDesktop(win,url,Number(port),join(root,'pair'))
   const js=code=>win.webContents.executeJavaScript(code)
   const rpc=(method,args={})=>js('window.koreNext.desktop('+JSON.stringify(method)+','+JSON.stringify(args)+')')
@@ -41,10 +42,8 @@ async function test(){
   const send=async (text,mode='normal')=>{
     await click('今天')
     await wait("document.querySelector('.today')")
+    await click(mode==='plan'?'计划模式':'执行模式')
     await js(`(()=>{
-      const select=document.querySelector('.composer select')
-      select.value='${mode}'
-      select.dispatchEvent(new Event('change',{bubbles:true}))
       const node=document.querySelector('.composer textarea')
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(node,${JSON.stringify(text)})
       node.dispatchEvent(new Event('input',{bubbles:true}))
@@ -55,7 +54,7 @@ async function test(){
     await send('原生会话停止测试')
     const busy="document.querySelector('.host-banner')?.innerText.includes('电脑控制中')"
     await wait(busy)
-    for(const [page,selector] of [['我的任务','.run-explorer'],['我的记忆','.memory-layout'],['设置','.settings-grid']]){
+    for(const [page,selector] of [['我的任务','.run-explorer'],['我的记忆','.memory-layout'],['设置','.settings-page']]){
       await js(`document.querySelector('[aria-label="${page}"]').click()`)
       await wait(`document.querySelector('${selector}')`)
       assert.ok(await js(busy))
@@ -79,6 +78,10 @@ async function test(){
     return
   }
   await click('提醒与日程')
+  await wait("document.querySelector('.inbox-empty')")
+  const fitsInbox=()=>js("Array.from(document.querySelectorAll('.inbox, .inbox article, .inbox-tabs, .inbox-footer')).every(el=>el.scrollWidth<=el.clientWidth+1)")
+  assert.ok(await fitsInbox())
+  assert.ok(await js("document.querySelector('.schedule-bar').getBoundingClientRect().bottom<=innerHeight"))
   await click('新建提醒')
   const date=new Date(Date.now()+180000)
   await js(`(()=>{
@@ -102,6 +105,7 @@ async function test(){
   const create=(n,delay)=>rpc('reminder.create',{timezone:'UTC',message:'test-only-'+n,run_at:new Date(Date.now()+delay).toISOString()})
   await create(1,1800)
   await wait("document.querySelector('.inbox article')")
+  assert.ok(await fitsInbox())
   await click('标为已读')
   await wait("document.querySelector('.inbox article').innerText.includes('已读')")
   await click('稍后 10 分钟')
@@ -124,15 +128,17 @@ async function test(){
   await wait("document.querySelectorAll('.inbox article').length===4")
   assert.equal((await rpc('notification.list')).items.length,2)
   if(process.env.UI_SCREENSHOTS)require('node:fs').writeFileSync(join(process.env.UI_SCREENSHOTS,'real-inbox.png'),(await win.webContents.capturePage()).resize({width:1100}).toPNG())
+  assert.equal(notifications,0)
+  assert.ok(errors.every(message=>!message.includes('test-only-')))
   console.log('真实后端表单、取消、入箱、已读、稍后、重启补偿、完成、历史通过')
   await send('明天下午三点提醒我test-only-开会')
-  await wait("document.querySelector('.reminder-form textarea')?.value==='test-only-开会'")
-  assert.equal(await js("document.querySelector('.reminder-form select').value"),'once')
-  await click('创建提醒')
-  await click('确认提醒')
-  await wait("document.querySelector('.inbox')")
+  await wait("document.querySelector('.direct-reminder')?.innerText.includes('test-only-开会')")
+  assert.equal((await rpc('reminder.list',{status:'scheduled'})).items.length,1)
+  await click('仅本次允许')
+  await wait("document.querySelector('.direct-reminder')?.innerText.includes('已设置提醒')")
   const onceItem=(await rpc('reminder.list',{status:'scheduled'})).items.find(item=>item.message==='test-only-开会')
   assert.ok(onceItem)
+  assert.equal(onceItem.repeat,'once')
   await rpc('reminder.cancel',{id:onceItem.id})
   await send('每天上午九点提醒我test-only-学习')
   await wait("document.querySelector('.reminder-form textarea')?.value==='test-only-学习'")
@@ -231,7 +237,31 @@ async function test(){
   await click('设置')
   await click('撤销授权')
   await click('撤销')
-  await wait("document.body.innerText.includes('没有持久授权')")
+  await wait("document.body.innerText.includes('暂无持久授权')")
+  const checkSettings=async()=>{
+    const overflow=await js(`Array.from(document.querySelectorAll('.settings-page,.settings-nav,.preferences,.preferences .settings-section,.preferences .mini-form'))
+      .filter(el=>el.clientWidth&&el.scrollWidth>el.clientWidth+1).map(el=>el.className)`)
+    assert.deepEqual(overflow,[])
+  }
+  for(const [width,theme] of [[980,'dark'],[1440,'light']]){
+    require('electron').nativeTheme.themeSource=theme
+    win.setSize(width,800)
+    await wait(`innerWidth===${width} && matchMedia('(prefers-color-scheme: ${theme})').matches`)
+    await click('偏好与授权')
+    await checkSettings()
+    await click('模型与服务')
+    await wait("document.querySelector('.model-panel input')")
+    await js("document.querySelector('.role-settings').open=true")
+    await checkSettings()
+    await click('扩展与知识')
+    await click('扩展管理')
+    await js("document.querySelectorAll('.add-extension').forEach(el=>el.open=true)")
+    await checkSettings()
+    await click('知识审核与实验')
+    await wait("document.querySelector('.rsi-panel')?.clientWidth>0")
+    await js("document.querySelectorAll('.governance .add-extension').forEach(el=>el.open=true)")
+    await checkSettings()
+  }
   console.log('恢复、记忆来源、归档、恢复归档、删除、授权撤销通过')
   assert.deepEqual(errors,[])
   await vite.close()

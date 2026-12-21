@@ -97,6 +97,9 @@ class LiveMemoryHost(Application):
 
 
 def serve(root, port, live_key=None, native=False):
+    pair = root / ".timoa-desktop"
+    if not pair.exists():
+        pair = root / "pair"
     settings = Settings(
         data_dir=root / "data",
         workspace_dir=root / "work",
@@ -123,7 +126,7 @@ def serve(root, port, live_key=None, native=False):
                             base_url="https://api.deepseek.com")
 
             host._active_model_config = model_config
-            uvicorn.run(create_app(host, root / "pair"), host="127.0.0.1", port=port, log_level="error")
+            uvicorn.run(create_app(host, pair), host="127.0.0.1", port=port, log_level="error")
         return
     with (
         patch.object(SecretStore, "permission_signing_key", return_value=secrets.token_bytes(32)),
@@ -153,7 +156,7 @@ def serve(root, port, live_key=None, native=False):
                 return result
 
             host.run_interrupt = check_release
-        uvicorn.run(create_app(host, root / "pair"), host="127.0.0.1", port=port, log_level="error", access_log=False)
+        uvicorn.run(create_app(host, pair), host="127.0.0.1", port=port, log_level="error", access_log=False)
 
 
 def start_host(root, port, live_key=None, *, native=False):
@@ -178,7 +181,7 @@ def start_host(root, port, live_key=None, *, native=False):
 
 
 @pytest.mark.skipif(os.getenv("TEST_ELECTRON") != "1", reason="需 Electron")
-def test_real_desktop(tmp_path):
+def test_real_desktop(tmp_path, capfd):
     import sqlite3
 
     with socket.socket() as sock:
@@ -208,6 +211,8 @@ def test_real_desktop(tmp_path):
     finally:
         host.kill()
         host.join()
+    captured = capfd.readouterr()
+    assert "test-only-" not in captured.out + captured.err
     db = sqlite3.connect(tmp_path / "data" / "koreagent-next.db")
     try:
         assert db.execute("SELECT COUNT(*) FROM runs WHERE recovered_from_run_id IS NOT NULL AND status='completed'").fetchone()[0] == 1
@@ -287,6 +292,156 @@ def test_native_stop(tmp_path):
         with sqlite3.connect(tmp_path / "data" / "koreagent-next.db") as db:
             assert db.execute("SELECT status FROM runs").fetchall() == [("interrupted",)]
             assert db.execute("SELECT value_json FROM kv WHERE key='native_released'").fetchone() == ("true",)
+    finally:
+        host.kill()
+        host.join()
+
+
+@pytest.mark.skipif(os.getenv("TEST_PACKAGE_DELIVERY") != "1", reason="需要独立 macOS 应用包")
+def test_package_delivery(tmp_path):
+    import json
+    import queue
+    import sqlite3
+    import threading
+    from datetime import UTC, datetime, timedelta
+
+    desktop = Path(__file__).resolve().parents[2] / "desktop"
+    binary = desktop / "out/TimoaAgent.app/Contents/MacOS/TimoaAgent"
+    development = os.getenv("TEST_DEV_DELIVERY") == "1"
+    if development:
+        command = ["node_modules/.bin/electron", "delivery.e2e.cjs"]
+    else:
+        command = [binary, f"--user-data-dir={tmp_path / 'profile'}"]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    (tmp_path / ".timoa-desktop").mkdir(mode=0o700)
+    host = start_host(tmp_path, port)
+    try:
+        directory = tmp_path / ".timoa-desktop"
+        info = json.loads((directory / f"{port}.json").read_text())
+        headers = {"Authorization": "Bearer " + info["token"]}
+
+        def call(method, **params):
+            response = httpx.post(
+                f"http://127.0.0.1:{port}/desktop", headers=headers,
+                json=dict(method=method, params=params), trust_env=False,
+            )
+            return response.json()["result"]
+
+        manual = os.getenv("TEST_OS_CLICK") == "1"
+        assert not (manual and development)
+        if manual:
+            command.append("--close-test-window")
+        stages = queue.Queue()
+
+        def expect_stage(expected, timeout):
+            try:
+                stage = stages.get(timeout=timeout)
+            except queue.Empty:
+                pytest.fail(f"{timeout} 秒内未收到 {expected} 事件")
+            assert stage == expected
+
+        def observe(stream):
+            for line in stream:
+                if line.startswith("delivery-stage "):
+                    stage = line.strip().split()[-1]
+                    print("delivery-stage", stage, flush=True)
+                    stages.put(stage)
+
+        with subprocess.Popen(
+            command, cwd=desktop, text=True,
+            stdout=subprocess.PIPE if manual else None,
+            env=dict(
+                os.environ, HOME=str(tmp_path), KORENEXT_PORT=str(port),
+                VITE_DEV_SERVER_URL="", TEST_ROOT=str(tmp_path),
+                TIMOA_DELIVERY_TRACE="1" if manual else "0",
+            ),
+        ) as process:
+            try:
+                for _ in range(40):
+                    assert process.poll() is None
+                    if call("reminder.health")["channel"] == "online":
+                        break
+                    time.sleep(0.25)
+                else:
+                    pytest.fail("独立应用未连接投递通道")
+                if development:
+                    time.sleep(2)
+                if manual:
+                    preview = os.getenv("TEST_OS_PREVIEW") == "1"
+                    assert not call("reminder.preferences.get")["preview"]
+                    if preview:
+                        assert call("reminder.preferences.update", preview=True)["preview"]
+                    print("等待测试主窗口自动关闭。预览开关", preview, flush=True)
+                    observer = threading.Thread(
+                        target=observe, args=(process.stdout,), daemon=True,
+                    )
+                    observer.start()
+                    expect_stage("closed", 120)
+                    time.sleep(5)
+                item = call(
+                    "reminder.create", request_key="package", message="本机验证",
+                    timezone="UTC", run_at=(datetime.now(UTC) + timedelta(seconds=2)).isoformat(timespec="seconds"),
+                )
+                for _ in range(60):
+                    result = call("reminder.get", id=item["id"])
+                    if result["delivery"] == "shown":
+                        break
+                    time.sleep(0.25)
+                assert result["delivery"] == "shown"
+                assert result["attempts"] == 1
+                if development:
+                    assert process.wait(timeout=25) == 0
+                    result = call("reminder.get", id=item["id"])
+                    assert result["read_at"] and result["resolution"] == "unresolved"
+                elif manual:
+                    print("已收到 show，请点击通知中心最新提醒。", flush=True)
+                    expect_stage("click", 60)
+                    expect_stage("forwarded", 10)
+                    for _ in range(20):
+                        result = call("reminder.get", id=item["id"])
+                        if result["read_at"]:
+                            break
+                        time.sleep(0.5)
+                    assert result["read_at"] and result["resolution"] == "unresolved"
+                    assert not result.get("child_id")
+                    print("真实点击已读，仍待处理", result["read_at"], flush=True)
+                    time.sleep(4)
+                else:
+                    assert not result["read_at"]
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+        with sqlite3.connect(tmp_path / "data" / "koreagent-next.db") as conn:
+            assert conn.execute("SELECT count(*) FROM delivery_attempts").fetchone()[0] == 1
+    finally:
+        host.kill()
+        host.join()
+
+
+@pytest.mark.skipif(os.getenv("TEST_DELIVERY_LOAD") != "1", reason="需要 macOS Electron")
+def test_delivery_resources(tmp_path):
+    import sqlite3
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    host = start_host(tmp_path, port)
+    desktop = Path(__file__).resolve().parents[2] / "desktop"
+    try:
+        path = tmp_path / "data" / "koreagent-next.db"
+        with sqlite3.connect(path) as db:
+            before = db.execute("PRAGMA page_count").fetchone()[0]
+            subprocess.run(
+                ["node_modules/.bin/electron", "delivery-resources.e2e.cjs"],
+                env=dict(os.environ, TEST_ROOT=str(tmp_path), KORENEXT_PORT=str(port)),
+                cwd=desktop, timeout=60, check=True,
+            )
+            after = db.execute("PRAGMA page_count").fetchone()[0]
+            print("重连后数据库页数", before, after)
+            assert not db.execute("SELECT 1 FROM delivery_attempts").fetchall()
+        db.close()
     finally:
         host.kill()
         host.join()

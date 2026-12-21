@@ -28,7 +28,8 @@ def check_text(text):
 
 async def reconstruct(db, rid: str, rule: Automation, correction: dict | None, confirmed: bool) -> Case:
     run = await db.fetchone("SELECT * FROM runs WHERE id=?", (rid,))
-    if not run or run["mode"] != "normal" or run["status"] not in ("completed", "failed") or run["recovered_from_run_id"]:
+    if (not run or run["source"] == "reminder" or run["mode"] != "normal"
+            or run["status"] not in ("completed", "failed") or run["recovered_from_run_id"]):
         raise ValueError("Not a replayable Run")
     events = await db.fetchall("SELECT data_json FROM events WHERE run_id=? AND type IN "
                                "('model_request','tool_call','tool_result','agent_completed') ORDER BY sequence", (rid,))

@@ -6,6 +6,7 @@ export function rpcUrl(): string {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     return `${protocol}//${window.location.host}/rpc`
   }
+  if(typeof window!=='undefined'&&window.koreNext?.port)return `ws://127.0.0.1:${window.koreNext.port}/rpc`
   return defaultRpcUrl
 }
 
