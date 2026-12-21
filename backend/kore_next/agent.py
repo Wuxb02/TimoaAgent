@@ -24,7 +24,16 @@ from .mcp import McpManager, McpToolError
 from .sandbox import SandboxSupervisor
 
 EventSink = Callable[[str, dict[str, Any]], Awaitable[None]]
-ApprovalGate = Callable[[str, str, dict[str, Any], str], Awaitable[bool]]
+
+
+@dataclass(frozen=True)
+class MemoryReview:
+    """仅由本次人工审批返回，不从模型参数或持久授权中读取。"""
+
+    checks: dict[str, bool]
+
+
+ApprovalGate = Callable[[str, str, dict[str, Any], str], Awaitable[bool | MemoryReview]]
 DeltaSink = Callable[[str], Awaitable[None]]
 
 
@@ -183,9 +192,16 @@ TOOLS.extend(
             {"memory_id": {"type": "string"}, "title": {"type": "string"}, "summary": {"type": "string"}, "content": {"type": "string"}},
             ["memory_id"],
         ),
-        _definition("memory_archive", "Archive a long-term memory.", {"memory_id": {"type": "string"}, "reason": {"type": "string"}}, ["memory_id"]),
         _definition(
-            "core_memory_update", "Set one stable core-memory entry.", {"key": {"type": "string"}, "value": {"type": "string"}}, ["key", "value"]
+            "memory_archive", "Archive an active memory only. Never archive a candidate.",
+            {"memory_id": {"type": "string"}, "reason": {"type": "string"}}, ["memory_id"],
+        ),
+        _definition(
+            "core_memory_update",
+            "Propose a core memory for review. Only status active is effective. "
+            "Use preferred_name for a preferred form of address.",
+            {"key": {"type": "string"}, "value": {"type": "string"}},
+            ["key", "value"],
         ),
         _definition("core_memory_remove", "Remove one core-memory entry.", {"key": {"type": "string"}}, ["key"]),
         _definition(
@@ -572,7 +588,9 @@ class ModelClient:
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json=request_body,
             ) as response:
-                response.raise_for_status()
+                if not response.is_success:
+                    await response.aread()
+                    response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -720,7 +738,9 @@ class ModelClient:
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json={**body, "stream": True},
             ) as response:
-                response.raise_for_status()
+                if not response.is_success:
+                    await response.aread()
+                    response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -913,7 +933,9 @@ class ModelClient:
                 headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"},
                 json={**body, "stream": True},
             ) as response:
-                response.raise_for_status()
+                if not response.is_success:
+                    await response.aread()
+                    response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -1211,6 +1233,7 @@ class ToolExecutor:
             "automation_resume",
             "automation_cancel",
         }:
+            review = None
             if name in {
                 "memory_create",
                 "memory_update",
@@ -1222,8 +1245,23 @@ class ToolExecutor:
                 "automation_resume",
                 "automation_cancel",
             }:
-                await self._require_approval(run_id, call_id, name, arguments, f"执行持久化操作 {name}")
+                review = await self._require_approval(
+                    run_id, call_id, name, arguments, f"执行持久化操作 {name}"
+                )
             result = await self.services.tool_call(name, arguments, run_id=run_id, mode=mode)
+            if review and name in {"core_memory_update", "memory_create"}:
+                item = result.get("candidate") or result["memory"]
+                if item["status"] == "candidate":
+                    if name == "core_memory_update" and (
+                        item["title"] != f"Core memory: {arguments['key']}"[:120]
+                        or item["summary"] != "Proposed core fact or preference"
+                    ):
+                        raise ValueError("已存在不同来源的候选，请在「我的记忆」中核对。")
+                    item = await self.services.memory_service.approve(
+                        item["id"], reviewer="local_user", checks=review.checks,
+                        revision=item["revision"],
+                    )
+                result = {"memory": item}
             return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         return f"Unknown tool: {name}"
 
@@ -1234,10 +1272,11 @@ class ToolExecutor:
         name: str,
         arguments: dict[str, Any],
         reason: str,
-    ) -> None:
+    ) -> MemoryReview | None:
         allowed = await self.approve(run_id, call_id, {**arguments, "tool_name": name}, reason)
         if not allowed:
             raise PermissionError("Denied by user")
+        return allowed if isinstance(allowed, MemoryReview) else None
 
     async def _web_search(self, query: str, limit: int) -> str:
         if not query.strip():

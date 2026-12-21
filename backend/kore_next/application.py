@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .agent import ModelClient, ToolExecutor
+from .agent import MemoryReview, ModelClient, ToolExecutor
 from .checkpoint import CheckpointStore
 from .computer import ComputerClient
 from .computer_guard import ComputerStagnationGuard
@@ -107,7 +107,7 @@ class Application:
             )
         )
         self.broadcast: Broadcaster = self._noop
-        self.approval_waiters: dict[str, asyncio.Future[bool]] = {}
+        self.approval_waiters: dict[str, asyncio.Future[bool | MemoryReview]] = {}
         self.running: dict[str, asyncio.Task[Any]] = {}
         self.background_tasks: set[asyncio.Task[Any]] = set()
         self.triggering_automations: set[str] = set()
@@ -728,11 +728,27 @@ class Application:
             model = ModelClient(self.settings, model_config) if trial is None else trial
             remember = await self.db.get_json("memory_enabled", True)
             cues = ""
+            deepseek = model_config.get("provider") == "deepseek"
             if recovery_state:
                 # Recovery resumes from model-facing messages and cumulative usage,
                 # so the new run inherits its predecessor's budget and tool state.
                 context_decision: ContextDecision | None = None
                 model_messages = list(recovery_state.get("model_messages", []))
+                # 旧检查点将成功的空输出记录成了 null。
+                for message in model_messages:
+                    if message["role"] == "tool" and message["content"] is None:
+                        message["content"] = ""
+                if not deepseek:
+                    for message in model_messages:
+                        message.pop("reasoning_content", None)
+                elif any(
+                    m.get("tool_calls") and "reasoning_content" not in m
+                    for m in model_messages
+                ):
+                    history = await self.conversation_get(
+                        {"conversation_id": run["conversation_id"]}
+                    )
+                    self._restore_tool_reasoning(model_messages, history["messages"])
                 total = dict(recovery_state.get("usage", {}))
                 start_step = int(recovery_state.get("next_step", 1))
                 plan_task_id = recovery_state.get("plan_task_id")
@@ -1034,29 +1050,10 @@ class Application:
                     provider=model_config.get("provider") or self.settings.provider,
                     model=model_config.get("model") or self.settings.model,
                 )
-                model_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": reply.content or "",
-                        **(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "id": c["id"],
-                                        "type": "function",
-                                        "function": {
-                                            "name": c["name"],
-                                            "arguments": dumps(c["arguments"]),
-                                        },
-                                    }
-                                    for c in reply.tool_calls
-                                ]
-                            }
-                            if reply.tool_calls
-                            else {}
-                        ),
-                    }
-                )
+                message = self._history_for_model([assistant])[0]
+                if deepseek and reply.tool_calls and reply.reasoning:
+                    message["reasoning_content"] = reply.reasoning
+                model_messages.append(message)
                 if not reply.tool_calls:
                     final = reply.content or ""
                     break
@@ -1104,7 +1101,7 @@ class Application:
                             pass
                     tool_message = {
                         "role": "tool",
-                        "content": output or error,
+                        "content": output if success else (output or error),
                         "name": call["name"],
                         "tool_call_id": call["id"],
                     }
@@ -1225,6 +1222,24 @@ class Application:
                 self._track_background(asyncio.create_task(self.rsi.after_run(run["id"])))
             self.computer_guard.clear(run["id"])
             await self.computer.end_run(run["id"])
+
+    @staticmethod
+    def _restore_tool_reasoning(
+        messages: list[dict[str, Any]], history: list[dict[str, Any]]
+    ) -> None:
+        # 旧检查点缺少推理字段，按整组工具调用 ID 匹配已保存的回复。
+        reasoning = {
+            tuple(call["id"] for call in item["tool_calls"]): item["reasoning"]
+            for item in history
+            if item.get("tool_calls") and item.get("reasoning")
+        }
+        for message in reversed(messages):
+            if message["role"] == "user":
+                break
+            if message.get("tool_calls"):
+                ids = tuple(call["id"] for call in message["tool_calls"])
+                if ids in reasoning:
+                    message.setdefault("reasoning_content", reasoning[ids])
 
     def _history_for_model(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result = []
@@ -1543,7 +1558,9 @@ class Application:
         ]
         return {"trace": trace, "events": visible_events, "usage_summary": usage_summary, "recovery": await self._recovery_info(run)}
 
-    async def _request_approval(self, run_id: str, call_id: str, arguments: dict[str, Any], reason: str) -> bool:
+    async def _request_approval(
+        self, run_id: str, call_id: str, arguments: dict[str, Any], reason: str,
+    ) -> bool | MemoryReview:
         stamp, aid = now(), uid()
         tool_name = str(arguments.get("tool_name") or ("computer" if reason.startswith("执行电脑操作") else "tool"))
         if self.settings.benchmark_container:
@@ -1645,10 +1662,16 @@ class Application:
         async with self.approval_lock:
             return await self._decide_once(aid, decision, scope)
 
-    async def _decide_once(self, aid: str, decision: bool, scope: str):
+    async def _decide_once(
+        self, aid: str, decision: bool, scope: str, review: MemoryReview | None = None,
+    ):
         approval = (await self.approval_get({"approval_id": aid}))["approval"]
         if approval["status"] != "pending":
             raise RpcFault(-32001, "Approval is already resolved")
+        if review:
+            if scope != "once" or approval["tool_name"] not in {"core_memory_update", "memory_create"}:
+                raise RpcFault(-32602, "仅本次新增记忆可以同时审核")
+            approval["memory_checks"] = review.checks
         if scope not in {"once", "run", "conversation", "global"}:
             raise RpcFault(-32602, "scope must be once, run, conversation, or global")
         if scope != "once" and self.permission_rules.signing_key is None:
@@ -1684,7 +1707,7 @@ class Application:
         )
         waiter = self.approval_waiters.get(aid)
         if waiter and not waiter.done():
-            waiter.set_result(decision)
+            waiter.set_result(review or decision)
         await self.broadcast("approval.resolved", approval)
         if approval.get("run_id"):
             try:
@@ -1705,6 +1728,13 @@ class Application:
         return {"approval": approval}
 
     async def approval_approve(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "memory_checks" in params:
+            async with self.approval_lock:
+                return await self._decide_once(
+                    str(required(params, "approval_id")), True,
+                    str(params.get("scope") or "once"),
+                    MemoryReview(dict(required(params, "memory_checks"))),
+                )
         return await self._resolve_approval(
             str(required(params, "approval_id")),
             True,
@@ -1870,16 +1900,20 @@ class Application:
             str(required(params, "memory_id")), title=str(required(params, "title")),
             summary=str(required(params, "summary")), content=str(required(params, "content")),
             reason="human_revision", source_ref=str(required(params, "source_ref")), source_type="manual",
+            candidate_revision=params.get("candidate_revision"),
         )}
 
     async def memory_approve(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"memory": await self.memory_service.approve(
-            str(required(params, "memory_id")), reviewer="local_user", checks=dict(required(params, "checks")),
+            str(required(params, "memory_id")), reviewer="local_user",
+            checks=dict(required(params, "checks")),
+            replace_id=params.get("replace_id"), revision=params.get("revision"),
         )}
 
     async def memory_quarantine(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"memory": await self.memory_service.quarantine(
             str(required(params, "memory_id")), reason=str(required(params, "reason")),
+            candidate_revision=params.get("candidate_revision"),
         )}
 
     async def memory_history(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2284,6 +2318,8 @@ class Application:
                 content=str(required(arguments, "value")), core_key=str(arguments["key"]), source_ref=run_id,
                 source_type="run",
             )
+            if candidate["status"] == "active":
+                return {"memory": candidate}
             return {"candidate": candidate}
         if name == "core_memory_remove":
             return {"entries": await self.memory_service.remove_core(str(required(arguments, "key")))}

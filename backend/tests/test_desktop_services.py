@@ -329,3 +329,70 @@ async def test_automation_overlap_during_scan_failure(api, state, monkeypatch):
     row = await app.db.fetchone("SELECT next_run_at FROM automations WHERE id=?", (item["id"],))
     assert row[0] == "2030-01-01T00:01:00Z"
     assert len(await app.db.fetchall("SELECT * FROM automation_occurrences")) == 1
+
+
+def memory_checks():
+    return dict.fromkeys(
+        ["relevance", "source", "applicability", "sensitive_information", "prompt_injection"],
+        True,
+    )
+
+
+@pytest.mark.parametrize("review_now", [True, False])
+async def test_review_memory_during_approval(api, review_now):
+    from kore_next.agent import ToolExecutor
+
+    app = api.app
+    executor = ToolExecutor(
+        app.settings, app._request_approval, app.publish_artifact, app.remember,
+        app.mcp_manager, app.computer, app,
+    )
+    executor.activated_tools.add("core_memory_update")
+    cid = (await app.conversation_create({}))["conversation"]["id"]
+    run = await app._new_run(cid, "请记住我叫小林", "normal")
+    args = {"key": "preferred_name", "value": "小林", "memory_checks": memory_checks()}
+    task = asyncio.create_task(
+        executor.execute(run["id"], "core_memory_update", args, "call")
+    )
+    async with asyncio.timeout(3):
+        while not app.approval_waiters:
+            assert not task.done()
+            await asyncio.sleep(0.01)
+    params = {"approval_id": next(iter(app.approval_waiters))}
+    if review_now:
+        params["memory_checks"] = memory_checks()
+        with pytest.raises(RpcFault):
+            await app.approval_approve({**params, "scope": "global"})
+    await app.approval_approve(params)
+    await task
+    data = await app.memory_service.list()
+    assert len(data["active"]) == int(review_now)
+    assert len(data["candidates"]) == int(not review_now)
+    assert ("小林" in data["core"]) == review_now
+
+
+async def test_memory_duplicate_conflict_and_rejection(api):
+    service = api.app.memory_service
+    args = dict(title="称呼", summary="偏好", core_key="preferred_name")
+    review = dict(reviewer="test", checks=memory_checks())
+    first = await service.create(**args, content="小林")
+    same = await service.create(**args, content=" 小林 ")
+    assert same["id"] == first["id"]
+    await service.approve(first["id"], **review)
+    second = await service.create(**args, content="小李")
+    with pytest.raises(ValueError, match="确认替换"):
+        await service.approve(second["id"], **review)
+    await service.quarantine(second["id"], "拒绝")
+    assert await service.core_entries() == {"preferred_name": "小林"}
+    third = await service.create(**args, content="小张")
+    await service.update(third["id"], content="张先生")
+    with pytest.raises(ValueError, match="重新审核"):
+        await service.approve(third["id"], revision=1, **review)
+    await service.approve(third["id"], replace_id=first["id"], **review)
+    assert await service.core_entries() == {"preferred_name": "张先生"}
+    assert len((await service.list())["active"]) == 1
+    with pytest.raises(ValueError, match="重新审核"):
+        await api.app.memory_quarantine({
+            "memory_id": third["id"], "candidate_revision": 2, "reason": "旧页面拒绝",
+        })
+    assert await service.core_entries() == {"preferred_name": "张先生"}

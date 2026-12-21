@@ -21,3 +21,9 @@ describe('对话内审批', () => {
     expect(belongsToChat({ conversation_id, run_id }, 'here', runs)).toBe(expected)
   })
 })
+
+it('区分按键与记忆项，保留未识别的记忆键和用户原文',()=>{
+  expect(approvalFacts({key:'Enter'},'computer_key')).toEqual([['按键','Enter']])
+  expect(approvalFacts({key:'custom',value:'core_memory_update'},'core_memory_update'))
+    .toEqual([['记忆项','custom'],['记忆内容','core_memory_update']])
+})

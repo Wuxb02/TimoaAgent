@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App'
 import { rpc } from './rpc'
@@ -506,4 +506,167 @@ it('当前模型失败仍可下拉选择，支持手填，修改密钥后清除�
   fireEvent.change(screen.getByLabelText('API Key'),{target:{value:'new-key'}})
   await waitFor(()=>expect(screen.queryByRole('option',{name:'beta'})).toBeNull())
   expect(screen.getByDisplayValue('custom')).toBeTruthy()
+})
+
+it('工具结果默认折叠，展开后保留原文',async()=>{
+  start(method=>method==='conversation.get'?{conversation,messages:[
+    {role:'tool',name:'get_current_time',content:'{"time":"12:00"}'},
+  ]}:undefined)
+  fireEvent.click(await screen.findByText('昨日对话'))
+  const summary=await screen.findByText('获取当前时间')
+  const result=summary.closest('details')!
+  expect(result.open).toBe(false)
+  fireEvent.click(summary)
+  expect(result.open).toBe(true)
+  expect(result.querySelector('pre')?.textContent).toBe('{"time":"12:00"}')
+})
+
+it('失败详情只展示一次错误，有检查点时提供恢复操作',async()=>{
+  start(method=>{
+    if(method==='run.list')return {runs:[{id:'r',status:'failed',user_message:'整理行程',error:'读取响应失败',stop_reason:'error'}]}
+    if(method==='trace.get')return {trace:{run_id:'r',status:'failed',stop_reason:'error'},events:[],usage_summary:{},recovery:{available:true}}
+  })
+  fireEvent.click((await screen.findByText('整理行程')).closest('button')!)
+  await screen.findByText('恢复运行')
+  expect(screen.getAllByText('读取响应失败')).toHaveLength(1)
+  expect(screen.queryByText('停止原因 · error')).toBeNull()
+})
+
+it('侧栏可取消或确认删除空会话，并保留当前会话草稿',async()=>{
+  const blank={id:'blank',title:'新对话',message_count:0}
+  let items=[conversation,blank]
+  const call=start(method=>{
+    if(method==='conversation.list')return {conversations:items}
+    if(method==='conversation.delete'){items=[conversation];return {deleted:true}}
+  })
+  fireEvent.click(await screen.findByText('昨日对话'))
+  await screen.findByText('旧消息')
+  type('保留草稿')
+  click('删除会话：新对话')
+  fireEvent.click(screen.getByText('返回'))
+  expect(call.mock.calls.some(([method])=>method==='conversation.delete')).toBe(false)
+  click('删除会话：新对话')
+  fireEvent.click(screen.getByText('删除会话'))
+  await waitFor(()=>expect(screen.queryByLabelText('删除会话：新对话')).toBeNull())
+  expect(call).toHaveBeenCalledWith('conversation.delete',{conversation_id:'blank'})
+  expect(input().value).toBe('保留草稿')
+})
+
+it('删除选中的空会话后回到首页草稿',async()=>{
+  const blank={id:'blank',title:'新对话',message_count:0}
+  let deleted=false
+  start(method=>{
+    if(method==='conversation.list')return {conversations:deleted?[]:[blank]}
+    if(method==='conversation.get')return {conversation:blank,messages:[]}
+    if(method==='conversation.delete'){deleted=true;return {deleted:true}}
+  })
+  type('首页草稿')
+  fireEvent.click(await screen.findByText('新对话',{selector:'.conversation-row span'}))
+  type('即将删除')
+  click('删除会话：新对话')
+  fireEvent.click(screen.getByText('删除会话'))
+  await waitFor(()=>expect(input().value).toBe('首页草稿'))
+  expect(screen.queryByLabelText('删除会话：新对话')).toBeNull()
+})
+
+it('运行时折叠工具摘要，审批展示候选记忆并保留中断入口',async()=>{
+  const events=vi.spyOn(rpc,'on')
+  const call=start(method=>method==='approval.list'?{approvals:[{
+    ...approval,conversation_id:'a',run_id:'r',tool_name:'core_memory_update',
+    arguments:{key:'name',value:'称呼用户为小林'},available_scopes:['once','run'],
+  }]}:undefined)
+  fireEvent.click(await screen.findByText('昨日对话'))
+  await screen.findByText('称呼用户为小林')
+  const listener=events.mock.calls.filter(([name])=>name==='agent.event').at(-1)![1]
+  const base={conversation_id:'a',run_id:'r'}
+  act(()=>{
+    listener({...base,type:'tool_call',tool_call:{id:'1',name:'memory_list'}})
+    listener({...base,type:'tool_result',tool_result:{tool_call_id:'1',output:'原始工具摘要'}})
+    listener({...base,type:'tool_call',tool_call:{id:'2',name:'core_memory_update'}})
+  })
+  expect(screen.getByText('已完成 1 项操作').closest('details')?.open).toBe(false)
+  expect(screen.getByText('原始工具摘要').closest('details')?.open).toBe(false)
+  expect(screen.getByText('等待审批 · 添加候选记忆')).toBeTruthy()
+  expect(screen.getByText('中断并保存').closest('.composer-row')).toBeTruthy()
+  fireEvent.click(screen.getByText('允许'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('approval.approve',{approval_id:'p',scope:'once'}))
+})
+
+it('审批卡用中文展示称呼，展开后仍能核对原始工具和参数',async()=>{
+  const tool_name='core_memory_update'
+  const args={key:'user_preferred_name',value:'小林',tool_name}
+  start(method=>method==='approval.list'?{approvals:[{
+    ...approval,tool_name,arguments:args,reason:'执行持久化操作 '+tool_name,
+  }]}:undefined)
+  click('审批')
+  const card=(await screen.findByRole('heading',{name:'添加候选记忆'})).closest('article')!
+  const details=screen.getByText('查看原始参数').closest('details')!
+  expect(details.open).toBe(false)
+  const visible=card.textContent!.replace(details.textContent!,'')
+  expect(visible).toContain('记忆项偏好称呼')
+  expect(visible).toContain('记忆内容小林')
+  expect(visible).not.toMatch(/core_memory_update|user_preferred_name|tool_name|value|按键/)
+  fireEvent.click(screen.getByText('查看原始参数'))
+  expect(details.open).toBe(true)
+  expect(JSON.parse(details.querySelector('pre')!.textContent!)).toEqual(args)
+})
+
+it('仅有候选时直接展示待审核内容，审核后刷新核心记忆',async()=>{
+  const item={id:'n',title:'Core memory: preferred_name',core_key:'preferred_name',content:'小林',revision:1}
+  let approved=false
+  const call=start(method=>{
+    if(method==='memory.list')return approved?
+      {active:[{...item,status:'active'}],core_entries:[{key:'preferred_name',value:'小林',revision:1}]}:
+      {candidates:[{...item,status:'candidate'}]}
+    if(method==='memory.approve'){approved=true;return {}}
+  })
+  click('我的记忆')
+  fireEvent.click(await screen.findByText('审核记忆'))
+  const enable=screen.getByText('确认并启用') as HTMLButtonElement
+  expect(enable.disabled).toBe(true)
+  for(const check of screen.getAllByRole('checkbox'))fireEvent.click(check)
+  fireEvent.click(enable)
+  await waitFor(()=>expect(document.querySelector('.core-entries')?.textContent).toContain('小林'))
+  expect(call).toHaveBeenCalledWith('memory.approve',expect.objectContaining({memory_id:'n',revision:1}))
+})
+
+it('仅用户明确选择立即审核并核对五项后提交本次记忆审核',async()=>{
+  const call=start(method=>method==='approval.list'?{approvals:[{
+    ...approval,tool_name:'core_memory_update',arguments:{key:'preferred_name',value:'小林'},
+  }]}:undefined)
+  click('审批')
+  fireEvent.click(await screen.findByText('这是我要求记住的内容，立即审核'))
+  const enable=screen.getByText('允许并启用') as HTMLButtonElement
+  expect(enable.disabled).toBe(true)
+  const checks=screen.getAllByRole('checkbox')
+  expect(checks).toHaveLength(5)
+  checks.forEach(check=>fireEvent.click(check))
+  fireEvent.click(enable)
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('approval.approve',{
+    approval_id:'p',scope:'once',memory_checks:{
+      relevance:true,source:true,applicability:true,sensitive_information:true,prompt_injection:true,
+    },
+  }))
+})
+
+it('同一称呼存在冲突时需明确确认替换，拒绝只隔离候选',async()=>{
+  const call=start(method=>method==='memory.list'?{
+    active:[{id:'old',status:'active',core_key:'user_preferred_name',content:'小林',revision:1}],
+    candidates:[{id:'new',status:'candidate',core_key:'preferred_name',content:'小李',revision:2}],
+  }:undefined)
+  click('我的记忆')
+  fireEvent.click(await screen.findByRole('button',{name:/待审核 1/}))
+  fireEvent.click(screen.getByText(/审核记忆 · 有同项记录/))
+  expect(screen.getByText('已生效 · 小林')).toBeTruthy()
+  const confirm=screen.getByLabelText('确认替换上方已生效的记忆')
+  const enable=screen.getByText('确认并启用') as HTMLButtonElement
+  screen.getAllByRole('checkbox').filter(check=>check!==confirm).forEach(check=>fireEvent.click(check))
+  expect(enable.disabled).toBe(true)
+  fireEvent.click(confirm)
+  expect(enable.disabled).toBe(false)
+  fireEvent.click(screen.getByText('拒绝并隔离'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('memory.quarantine',expect.objectContaining({
+    memory_id:'new',candidate_revision:2,
+  })))
+  expect(call).not.toHaveBeenCalledWith('memory.approve',expect.anything())
 })

@@ -48,4 +48,4 @@ export interface RunTracePayload {
     total_tokens:number;event_count:number};
   events:TraceEvent[];usage_summary:RunUsageSummary;
 }
-export interface MemoryItem { source_ref?:string; source_type?:string; id:string; title:string; summary:string; content?:string; status:string; access_count:number; revision:number; created_at:string; updated_at:string }
+export interface MemoryItem { core_key?:string; supersedes_id?:string; risk_flags?:Record<string,boolean>; applicability?:string; source_ref?:string; source_type?:string; id:string; title:string; summary:string; content?:string; status:string; access_count:number; revision:number; created_at:string; updated_at:string }

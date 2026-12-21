@@ -91,7 +91,7 @@ function TaskSpecEditor({ task, refresh }: { task: any; refresh(): unknown }) {
 
 export default function KnowledgeGovernance({ skills, installedSkills, refreshSkills }: { skills: any[]; installedSkills: any[]; refreshSkills(): unknown }) {
   const wiki = useQuery({ queryKey: ['wiki-governance'], queryFn: () => rpc.call<{entries: any[]}>('wiki.list', {}).then(value => value.entries) })
-  const memory = useQuery({ queryKey: ['memory-governance'], queryFn: () => rpc.call<any>('memory.list', {}) })
+  const memory = useQuery({ queryKey: ['memory'], queryFn: () => rpc.call<any>('memory.list', {}) })
   const tasks = useQuery({ queryKey: ['task-specs'], queryFn: () => rpc.call<{tasks: any[]}>('task.list', {limit: 100}).then(value => value.tasks) })
   const [draft, setDraft] = useState({ title: '', summary: '', content: '', source_type: 'manual', source_ref: '', applicability: '', supersedes_id: '' })
   const [memoryDraft, setMemoryDraft] = useState({ id: '', title: '', summary: '', content: '', source_ref: '', applicability: 'user' })

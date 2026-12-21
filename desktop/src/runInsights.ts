@@ -1,3 +1,4 @@
+import { toolLabel } from './approvalPresentation'
 import type { ContextSnapshot, TraceEvent } from './types'
 
 export interface ContextStep {
@@ -59,30 +60,30 @@ export function activityEntries(events:TraceEvent[]):ActivityEntry[] {
     let title=eventTitle(event)
     switch(event.type){
       case 'agent_started':description='Agent 已接收任务。';break
-      case 'run_recovered':description=`沿用之前 ${event.inherited_model_calls||0} 次模型调用与 ${formatTokens((event.inherited_usage as {total_tokens?:number}|undefined)?.total_tokens)} tokens 的运行预算。`;break
+      case 'run_recovered':description=`沿用之前 ${event.inherited_model_calls||0} 次模型调用与 ${formatTokens((event.inherited_usage as {total_tokens?:number}|undefined)?.total_tokens)} 个词元 的运行预算。`;break
       case 'context_prepared':
         if(!event.context?.compacted)continue
-        description=`输入从 ${formatTokens(event.context.original_estimated_tokens)} 压缩到 ${formatTokens(event.context.prepared_input_tokens)} tokens；移除 ${event.context.dropped_messages} 条较早消息。`
+        description=`输入从 ${formatTokens(event.context.original_estimated_tokens)} 压缩到 ${formatTokens(event.context.prepared_input_tokens)} 个词元；移除 ${event.context.dropped_messages} 条较早消息。`
         tone='warning';break
       case 'assistant_message':
         description=event.message?.tool_calls?.length
-          ?`模型选择了 ${event.message.tool_calls.length} 个工具；本步使用 ${formatTokens(event.usage?.total_tokens)} tokens。`
-          :`模型给出回复；本步使用 ${formatTokens(event.usage?.total_tokens)} tokens。`
+          ?`模型选择了 ${event.message.tool_calls.length} 个工具；本步使用 ${formatTokens(event.usage?.total_tokens)} 个词元。`
+          :`模型给出回复；本步使用 ${formatTokens(event.usage?.total_tokens)} 个词元。`
         break
-      case 'tool_call':title=`调用 ${event.tool_call?.name||'工具'}`;description='正在执行工具操作。';break
+      case 'tool_call':title=`调用 ${toolLabel(event.tool_call?.name||'工具')}`;description='正在执行工具操作。';break
       case 'tool_result':{
         const result=event.tool_result
-        title=`${result?.success?'完成':'失败'} · ${result?.tool_name||toolNames.get(result?.tool_call_id||'')||'工具'}`
-        description=`耗时 ${formatDuration(result?.duration_ms)}${result?.success?'':`；${result?.error||'执行失败'}`}`
+        title=`${result?.success?'完成':'失败'} · ${toolLabel(result?.tool_name||toolNames.get(result?.tool_call_id||'')||'工具')}`
+        description=`耗时 ${formatDuration(result?.duration_ms)}${result?.success?'':`；${presentRunError(result?.error||'执行失败')}`}`
         tone=result?.success?'success':'danger';break
       }
-      case 'approval_requested':description=`${String(event.tool_name||'工具')} 需要用户允许。`;tone='warning';break
-      case 'approval_resolved':description=`${String(event.tool_name||'工具')}：${String(event.approval_status||'已处理')}。`;tone=event.approval_status==='approved'?'success':'warning';break
+      case 'approval_requested':description=`${toolLabel(String(event.tool_name||'工具'))} 需要用户允许。`;tone='warning';break
+      case 'approval_resolved':description=`${toolLabel(String(event.tool_name||'工具'))}：${event.approval_status==='approved'?'已允许':event.approval_status==='denied'?'已拒绝':'已处理'}。`;tone=event.approval_status==='approved'?'success':'warning';break
       case 'run_budget_warning':case 'run_budget_finalizing':case 'run_budget_exceeded':
-        description=`原因：${event.run_budget_reason==='model_calls'?'模型调用次数':'Token 用量'}；已用 ${formatTokens(event.run_budget_chargeable_tokens as number)} tokens、${event.run_budget_model_calls} 次调用。`
+        description=`原因：${event.run_budget_reason==='model_calls'?'模型调用次数':'词元用量'}；已用 ${formatTokens(event.run_budget_chargeable_tokens as number)} 个词元、${event.run_budget_model_calls} 次调用。`
         tone=event.type==='run_budget_exceeded'?'danger':'warning';break
       case 'auxiliary_model_completed':
-        description=`${roleLabel(event.role)}使用 ${formatTokens(event.usage?.total_tokens)} tokens。`;break
+        description=`${roleLabel(event.role)}使用 ${formatTokens(event.usage?.total_tokens)} 个词元。`;break
       case 'agent_completed':description='任务已完成。';tone='success';break
       case 'agent_failed':description=typeof event.error==='object'?event.error?.message||'运行失败。':String(event.error||'运行失败。');tone='danger';break
       case 'post_run_started':description='正在整理记忆和可复用经验。';break
@@ -90,6 +91,7 @@ export function activityEntries(events:TraceEvent[]):ActivityEntry[] {
       case 'post_run_failed':description=typeof event.error==='object'?event.error?.message||'运行后处理失败。':String(event.error||'运行后处理失败。');tone='danger';break
       default:continue
     }
+    if(event.type==='agent_failed'||event.type==='post_run_failed')description=presentRunError(description)
     entries.push({id:event.event_id,time:event.event_time,step:traceStep(event),title,description,tone})
   }
   return entries
@@ -103,7 +105,21 @@ export function formatTokens(value:number|null|undefined):string {
   return value===null||value===undefined?'未提供':new Intl.NumberFormat('zh-CN').format(value)
 }
 
+const memoryErrors = new Map([
+  ['Only an active memory can be archived', '仅已生效的记忆可以归档。请在“我的记忆”中查看该条目的状态。'],
+  ['Only a candidate or active memory can be updated', '仅候选记忆和已生效的记忆可以更新。'],
+  ['Only a candidate or active memory can be quarantined', '仅候选记忆和已生效的记忆可以隔离。'],
+  ['Only active or quarantined memories can be revised', '仅已生效或已隔离的记忆可以修订。'],
+  ['Only a candidate can be approved', '仅候选条目可以审核通过。'],
+  ['The replaced memory is no longer current', '要替换的记忆已发生变化，请刷新后重新核对。'],
+  ['memory not found', '未找到这条记忆。'],
+])
+
+export function presentRunError(message:string):string {
+  return memoryErrors.get(message.trim()) ?? message
+}
+
 export function formatDuration(milliseconds:number|null|undefined):string {
   if(milliseconds===null||milliseconds===undefined)return '未知'
-  return milliseconds<1000?`${milliseconds} ms`:`${(milliseconds/1000).toFixed(1)} s`
+  return milliseconds<1000?`${milliseconds} 毫秒`:`${(milliseconds/1000).toFixed(1)} 秒`
 }

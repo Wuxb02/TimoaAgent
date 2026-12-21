@@ -1,7 +1,7 @@
 import { Select } from './Select'
 import { useEffect, useMemo, useState } from 'react'
 import { CheckCircle2, ShieldAlert, XCircle } from 'lucide-react'
-import { approvalFacts, approvalImpact, approvalTitle, permissionScopeLabel } from './approvalPresentation'
+import { approvalFacts, approvalReason, approvalImpact, approvalTitle, permissionScopeLabel } from './approvalPresentation'
 import { rpc } from './rpc'
 import type { Approval, PermissionScope } from './types'
 import { queueDesktopApproval, resolveApproval } from './liveState'
@@ -45,7 +45,7 @@ export default function ApprovalWindow() {
   if(!current)return <main className="approval-window empty-window"><CheckCircle2/><strong>没有待处理的电脑操作</strong><p>窗口可以安全关闭。</p></main>
   return <main className="approval-window">
     <header><span><ShieldAlert size={19}/></span><div><strong>允许 TimoaAgent 操作这台电脑？</strong><small>{queue.length>1?`另有 ${queue.length-1} 项等待处理`:'请检查本次操作'}</small></div></header>
-    <section>{error&&<p role="alert">{error}</p>}<h1>{approvalTitle(current)}</h1><p>{current.reason}</p><p>{approvalImpact(current.tool_name)}</p><p>记住授权仅适用于工具和完整参数都相同的操作；换一个命令或内容需要重新审批。</p><code>{current.tool_name}</code><dl className="approval-facts">{approvalFacts(current.arguments).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl><details><summary>查看原始参数</summary><pre>{summary}</pre></details></section>
+    <section>{error&&<p role="alert">{error}</p>}<h1>{approvalTitle(current)}</h1>{approvalReason(current)&&<p>{approvalReason(current)}</p>}<p>{approvalImpact(current.tool_name)}</p><p>记住授权仅适用于工具和完整参数都相同的操作；换一个命令或内容需要重新审批。</p><dl className="approval-facts">{approvalFacts(current.arguments,current.tool_name).map(([key,value],index)=><div key={index}><dt>{key}</dt><dd>{value}</dd></div>)}</dl><details><summary>查看原始参数</summary><code>{current.tool_name}</code><pre>{summary}</pre></details></section>
     <footer><Select value={scope} onChange={event=>setChoice({id:current.id,scope:event.target.value as PermissionScope})} aria-label="允许范围">{(current.available_scopes||['once']).map(item=><option key={item} value={item}>{permissionScopeLabel(item)}</option>)}</Select><button disabled={busy} onClick={()=>decide(false)}><XCircle size={15}/>拒绝</button><button className="primary" disabled={busy} onClick={()=>decide(true)}><CheckCircle2 size={15}/>允许</button></footer>
   </main>
 }

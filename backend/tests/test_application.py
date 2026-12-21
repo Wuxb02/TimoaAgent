@@ -151,7 +151,15 @@ async def test_session_search_finds_other_conversations_and_tracks_deletion(app)
     assert (await app.conversation_search({"query": "星球"}))["matches"] == []
 
 
-async def test_model_requests_are_durable_and_tool_activation_survives_checkpoint(app, monkeypatch):
+@pytest.mark.parametrize("provider", ["deepseek", "openai"])
+async def test_model_requests_are_durable_and_tool_activation_survives_checkpoint(
+    app, monkeypatch, provider
+):
+    async def config():
+        return {"provider": provider}
+
+    monkeypatch.setattr(app, "_active_model_config", config)
+
     conversation = (await app.conversation_create({}))["conversation"]
     await app._add_message(conversation["id"], {"role": "user", "content": "Find memory tools"})
     run = await app._new_run(conversation["id"], "Find memory tools", "normal")
@@ -160,7 +168,7 @@ async def test_model_requests_are_durable_and_tool_activation_survives_checkpoin
     async def fake_complete(_self, messages, extra_tools, base_tools, **_kwargs):
         calls.append((deepcopy(messages), [*base_tools, *extra_tools]))
         if len(calls) == 1:
-            return ModelReply(content="", reasoning=None, tool_calls=[{
+            return ModelReply(content="", reasoning="plan", tool_calls=[{
                 "id": "find-tools", "name": "tool_catalog", "arguments": {"query": "memory"},
             }], usage={"input_tokens": 100, "output_tokens": 10, "total_tokens": 110})
         return ModelReply(content="Found tools", reasoning=None, tool_calls=[], usage={
@@ -174,6 +182,14 @@ async def test_model_requests_are_durable_and_tool_activation_survives_checkpoin
     monkeypatch.setattr(app, "_post_run", no_post_run)
     await app._execute_run(run)
     checkpoint = await app.checkpoints.get(run["id"])
+    reply = next(m for m in calls[1][0] if m.get("tool_calls"))
+    if provider == "deepseek":
+        assert reply.pop("reasoning_content") == "plan"
+        history = await app.conversation_get({"conversation_id": conversation["id"]})
+        app._restore_tool_reasoning(calls[1][0], history["messages"])
+        assert reply["reasoning_content"] == "plan"
+    else:
+        assert "reasoning_content" not in reply
     assert "memory_read" in checkpoint["state"]["activated_tools"]
     assert "memory_read" in {tool["function"]["name"] for tool in calls[1][1]}
     trace = await app.trace_get({"run_id": run["id"], "include_model_requests": True})
@@ -538,3 +554,55 @@ async def test_quarantining_promoted_skill_disables_it(app):
     assert updated["enabled"] is False
     with pytest.raises(RpcFault, match="Quarantined Skill cannot be enabled"):
         await app.skill_set_enabled({"name": "writer", "scope": "project", "enabled": True})
+
+@pytest.mark.parametrize(
+    "provider,style",
+    [("deepseek", "chat_completions"), ("openai", "responses"),
+     ("anthropic", "anthropic_messages")],
+)
+async def test_stream_error_preserves_provider_detail(monkeypatch, provider, style):
+    from kore_next.agent import ModelClient
+
+    async def handler(request):
+        return httpx.Response(400, stream=httpx.ByteStream(
+            b'{"error":"missing reasoning_content"}'
+        ))
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(handler), **kw),
+    )
+    model = ModelClient(Settings(), {
+        "provider": provider, "api_style": style, "api_key": "test",
+        "base_url": "https://example.invalid", "model": "test",
+    })
+
+    async def sink(delta):
+        pytest.fail("错误响应不应产生增量")
+
+    with pytest.raises(RuntimeError, match="HTTP 400.*missing reasoning_content"):
+        await model.complete(
+            [{"role": "user", "content": "test"}], base_tools=[], on_text_delta=sink
+        )
+
+
+async def test_empty_tool_output_remains_text(app, monkeypatch):
+    conversation = (await app.conversation_create({}))["conversation"]
+    cid = conversation["id"]
+    await app._add_message(cid, {"role": "user", "content": "list"})
+    run = await app._new_run(cid, "list", "normal")
+    calls = []
+
+    async def complete(self, messages, *args, **kwargs):
+        calls.append(deepcopy(messages))
+        if len(calls) == 1:
+            return ModelReply("", None, [
+                {"id": "ls", "name": "list_files", "arguments": {"path": "."}}
+            ], {})
+        return ModelReply("done", None, [], {})
+
+    monkeypatch.setattr("kore_next.application.ModelClient.complete", complete)
+    await app._execute_run(run)
+    assert calls[1][-1]["role"] == "tool"
+    assert calls[1][-1]["content"] == ""

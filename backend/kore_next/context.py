@@ -46,7 +46,7 @@ class TokenEstimator:
 
     def count_message(self, message: dict[str, Any]) -> int:
         total = 6 + self.count_text(str(message.get("content") or ""))
-        total += self.count_text(str(message.get("reasoning") or ""))
+        total += self.count_text(str(message.get("reasoning_content") or message.get("reasoning") or ""))
         if message.get("tool_calls"):
             total += self.count_text(json.dumps(message["tool_calls"], ensure_ascii=False))
         return total

@@ -23,9 +23,21 @@ describe('run detail presentation',()=>{
       event('tool_result',1,{tool_result:{tool_call_id:'call-1',success:false,error:'timeout',duration_ms:1500}}),
       event('run_budget_finalizing',2,{run_budget_reason:'model_calls',run_budget_chargeable_tokens:500,run_budget_model_calls:20}),
     ])
-    expect(entries.map(item=>item.title)).toEqual(['调用 web_search','失败 · web_search','准备结束运行'])
+    expect(entries.map(item=>item.title)).toEqual(['调用 搜索网页','失败 · 搜索网页','准备结束运行'])
     expect(entries[1].description).toContain('timeout')
     expect(entries[2].description).toContain('模型调用次数')
     expect(eventCategory(event('auxiliary_model_completed',2))).toBe('memory')
   })
+})
+
+it('归档失败时显示中文原因和耗时，并保留原始事件',()=>{
+  const error='Only an active memory can be archived'
+  const result=event('tool_result',3,{tool_result:{
+    tool_call_id:'archive',tool_name:'memory_archive',success:false,error,duration_ms:1700,
+  }})
+  const [entry]=activityEntries([result])
+  expect(entry.title).toBe('失败 · 归档记忆')
+  expect(entry.description).toContain('耗时 1.7 秒；仅已生效的记忆可以归档')
+  expect(entry.description).not.toContain(error)
+  expect(result.tool_result?.error).toBe(error)
 })

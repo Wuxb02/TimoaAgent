@@ -15,6 +15,13 @@ from .wiki import scan_knowledge
 ReflectionModel = Callable[[str], Awaitable[str]]
 
 
+def core_identity(key: str) -> str:
+    normalized = key.strip().lower().replace(" ", "_")[:80]
+    if normalized in {"user_preferred_name", "preferred_name"}:
+        return "preferred_name"
+    return normalized
+
+
 class MemoryService:
     """管理长期记忆的候选、人工审核、版本修订和归档。"""
 
@@ -107,10 +114,32 @@ class MemoryService:
             "archive_reason": None,
         }
         memory["lineage_id"] = memory["lineage_id"] or memory["id"]
-        await self.db.execute(
-            "INSERT INTO memories(id,data_json,status,updated_at) VALUES(?,?,?,?)",
-            (memory["id"], dumps(memory), "candidate", stamp),
-        )
+        async with self.db.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            if not supersedes_id:
+                rows = await (await db.execute(
+                    "SELECT data_json FROM memories "
+                    "WHERE status IN ('candidate', 'active')"
+                )).fetchall()
+                for row in rows:
+                    existing = loads(row["data_json"], {})
+                    if existing.get("supersedes_id"):
+                        continue
+                    if core_key:
+                        same = core_identity(existing.get("core_key") or "") == core_identity(core_key)
+                    else:
+                        same = not existing.get("core_key") and all(
+                            existing.get(k) == memory[k] for k in ("title", "summary")
+                        )
+                    if same and all(
+                        existing.get(k) == memory[k] for k in ("content", "applicability")
+                    ):
+                        return existing
+            await db.execute(
+                "INSERT INTO memories(id,data_json,status,updated_at) VALUES(?,?,?,?)",
+                (memory["id"], dumps(memory), "candidate", stamp),
+            )
+            await db.commit()
         self.store.write(memory)
         return memory
 
@@ -128,8 +157,10 @@ class MemoryService:
     async def update(
         self, memory_id: str, *, title: str | None = None, summary: str | None = None, content: str | None = None,
         reason: str = "agent_tool", source_ref: str | None = None, source_type: str | None = None,
+        candidate_revision: int | None = None,
     ) -> dict[str, Any]:
         memory = await self.get(memory_id, touch=False)
+        self._check_candidate(memory, candidate_revision)
         if memory["status"] in {"active", "quarantined"}:
             return await self.create(
                 title=title if title is not None else memory["title"],
@@ -154,10 +185,20 @@ class MemoryService:
         if source_type:
             memory["source_type"] = source_type
         memory["risk_flags"] = scan_knowledge("\n".join((memory["title"], memory["summary"], memory["content"])))
-        await self._save(memory)
+        await self._save(memory, candidate_revision=memory["revision"] - 1)
         return memory
 
-    async def approve(self, memory_id: str, *, reviewer: str, checks: dict[str, bool]) -> dict[str, Any]:
+    @staticmethod
+    def _check_candidate(memory: dict[str, Any], revision: int | None) -> None:
+        if revision is not None and (
+            memory["status"] != "candidate" or memory["revision"] != revision
+        ):
+            raise ValueError("记忆状态或内容已更新，请刷新后重新审核。")
+
+    async def approve(
+        self, memory_id: str, *, reviewer: str, checks: dict[str, bool],
+        replace_id: str | None = None, revision: int | None = None,
+    ) -> dict[str, Any]:
         required = {"relevance", "source", "applicability", "sensitive_information", "prompt_injection"}
         if not reviewer.strip() or not required.issubset(checks) or not all(checks[key] is True for key in required):
             raise ValueError("Reviewer and all five review checks are required")
@@ -176,7 +217,26 @@ class MemoryService:
                 await db.execute("SELECT 1 FROM runs WHERE id=?", (memory.get("source_ref"),))
             ).fetchone():
                 raise ValueError("Candidate source run cannot be verified")
+            self._check_candidate(memory, revision)
             previous_id = memory.get("supersedes_id")
+            if memory.get("core_key"):
+                key = core_identity(memory["core_key"])
+                rows = await (await db.execute(
+                    "SELECT data_json FROM memories WHERE status='active'"
+                )).fetchall()
+                for row in rows:
+                    active = loads(row["data_json"], {})
+                    if core_identity(active.get("core_key") or "") != key:
+                        continue
+                    if not previous_id and replace_id == active["id"]:
+                        previous_id = replace_id
+                        memory["supersedes_id"] = previous_id
+                        memory["lineage_id"] = active["lineage_id"]
+                    if previous_id != active["id"]:
+                        raise ValueError("已有同项记忆，请在「我的记忆」中核对后确认替换。")
+                    memory["core_key"] = active["core_key"]
+                if replace_id and replace_id != previous_id:
+                    raise ValueError("原记忆已变化，请刷新后重新审核。")
             stamp = now()
             if previous_id:
                 prior_row = await (await db.execute("SELECT data_json FROM memories WHERE id=?", (previous_id,))).fetchone()
@@ -204,15 +264,19 @@ class MemoryService:
         await self.maintain()
         return memory
 
-    async def quarantine(self, memory_id: str, reason: str) -> dict[str, Any]:
+    async def quarantine(
+        self, memory_id: str, reason: str, *, candidate_revision: int | None = None,
+    ) -> dict[str, Any]:
         if not reason.strip():
             raise ValueError("A quarantine reason is required")
         memory = await self.get(memory_id, touch=False)
+        self._check_candidate(memory, candidate_revision)
         if memory["status"] not in {"candidate", "active"}:
             raise ValueError("Only a candidate or active memory can be quarantined")
+        was_active = memory["status"] == "active"
         memory.update(status="quarantined", quarantine_reason=reason.strip(), updated_at=now())
-        await self._save(memory)
-        if memory.get("core_key"):
+        await self._save(memory, candidate_revision=candidate_revision)
+        if was_active and memory.get("core_key"):
             await self.remove_core(memory["core_key"])
         return memory
 
@@ -492,11 +556,19 @@ class MemoryService:
                 return item
         return None
 
-    async def _save(self, memory: dict[str, Any]) -> None:
-        await self.db.execute(
-            "UPDATE memories SET data_json=?,status=?,updated_at=? WHERE id=?",
-            (dumps(memory), memory["status"], memory["updated_at"], memory["id"]),
-        )
+    async def _save(
+        self, memory: dict[str, Any], *, candidate_revision: int | None = None,
+    ) -> None:
+        sql = "UPDATE memories SET data_json=?,status=?,updated_at=? WHERE id=?"
+        args = [dumps(memory), memory["status"], memory["updated_at"], memory["id"]]
+        if candidate_revision is not None:
+            sql += " AND status='candidate' AND json_extract(data_json,'$.revision')=?"
+            args.append(candidate_revision)
+        async with self.db.connect() as db:
+            cursor = await db.execute(sql, args)
+            if cursor.rowcount != 1:
+                raise ValueError("记忆状态或内容已更新，请刷新后重新审核。")
+            await db.commit()
         self.store.write(memory)
         await self.search.sync(memory)
 

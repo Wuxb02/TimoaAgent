@@ -2,7 +2,7 @@ import { Send, ShieldCheck } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useMutation,useQuery,useQueryClient } from '@tanstack/react-query'
 import { useConfirmAction } from './ConfirmDialog'
-import { permissionScopeLabel } from './approvalPresentation'
+import { permissionScopeLabel, toolLabel } from './approvalPresentation'
 import type { MemoryItem, PermissionScope } from './types'
 
 type Rule={id:string;tool_name:string;scope:PermissionScope;scope_id:string;created_at:string}
@@ -19,9 +19,9 @@ export function AccessSettings(){
     {rules.error&&<button onClick={()=>rules.refetch()}>授权读取失败，重试</button>}
     {rules.data?.length===0&&<p className="access-empty">暂无持久授权。选择持续允许某项操作后，可在这里查看或撤销。</p>}
     {rules.data?.map(rule=><div className="preference-row" key={rule.id}>
-      <div><strong>{rule.tool_name}</strong><small>{permissionScopeLabel(rule.scope)} · {rule.scope_id} · {new Date(rule.created_at).toLocaleString()}</small></div>
+      <div><strong>{toolLabel(rule.tool_name)}</strong><small>{permissionScopeLabel(rule.scope)} · {rule.scope_id} · {new Date(rule.created_at).toLocaleString()}</small></div>
       <button disabled={revoke.isPending} onClick={async()=>{
-        if(await confirm({title:'撤销授权？',message:rule.tool_name+' · '+permissionScopeLabel(rule.scope),confirmLabel:'撤销'}))revoke.mutate(rule.id)
+        if(await confirm({title:'撤销授权？',message:toolLabel(rule.tool_name)+' · '+permissionScopeLabel(rule.scope),confirmLabel:'撤销'}))revoke.mutate(rule.id)
       }}>撤销授权</button>
     </div>)}
     {revoke.error&&<p role="alert">撤销失败，请重新核对授权。</p>}
@@ -43,7 +43,7 @@ export function MemoryActions({item}:{item:MemoryItem}){
   const confirm=useConfirmAction()
   const client=useQueryClient()
   const change=useMutation({mutationFn:(action:string)=>call('memory.'+action,{id:item.id}),
-    onSuccess:()=>Promise.all(['memory','memory-governance','conversation'].map(key=>client.invalidateQueries({queryKey:[key]})))})
+    onSuccess:()=>Promise.all(['memory','conversation'].map(key=>client.invalidateQueries({queryKey:[key]})))})
   const archived=item.status==='archived'
   return <div className="inline-actions">
     <button disabled={change.isPending} onClick={()=>change.mutate(archived?'restore':'archive')}>{archived?'恢复归档':'归档'}</button>

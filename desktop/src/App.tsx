@@ -1,3 +1,4 @@
+import { presentRunError } from './runInsights'
 import { Select } from './Select'
 import { AcceptedChatError, DirectReminder, submitDirect, usePrivateTurns } from './DirectReminder'
 import { MemoryActions,MemorySwitch,TemporaryChat } from './Privacy'
@@ -6,7 +7,7 @@ import { overviewRuns,pendingApprovals } from './overview'
 import { shouldNotify } from './notificationPolicy'
 import { parseSchedule,nextTime,localTime } from './schedule'
 import { RecentChats } from './RecentChats'
-import { MemoryRevision } from './MemoryRevision'
+import { MemoryRevision, CandidateReview, ReviewOnApproval, memoryIdentity, memoryLabel } from './MemoryRevision'
 import { Today } from './Today'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -16,10 +17,10 @@ import {
   Archive, Brain, CheckCircle2, ChevronRight, Clock3, Cpu, ExternalLink,
   FileOutput, MessageSquare, PauseCircle, Pencil,
   Plus, RefreshCw, Search, Settings, ShieldCheck, Trash2,
-  X, XCircle, Zap,
+  Wrench, X, XCircle, Zap,
 } from 'lucide-react'
 import { artifactContentUrl, computerScreenshotUrl } from './apiConfig'
-import { belongsToChat, approvalImpact, approvalFacts, approvalTitle, permissionScopeLabel } from './approvalPresentation'
+import { belongsToChat, approvalImpact, approvalReason, approvalFacts, approvalTitle, toolLabel, permissionScopeLabel } from './approvalPresentation'
 import { queryKeysForAgentEvent } from './eventInvalidation'
 import { ConfirmProvider, useConfirmAction } from './ConfirmDialog'
 import { reduceAgentEvent, type LiveRunState } from './liveState'
@@ -105,6 +106,30 @@ function AppContent(){
   const approvalSummary=useQuery(pendingApprovals)
   const runningCount=runSummary.data?.filter(item=>['pending','running'].includes(item.status)).length||0
   const approvalCount=approvalSummary.data?.length||0
+  const remove=useMutation({
+    mutationFn:(id:string)=>rpc.call('conversation.delete',{conversation_id:id}),
+    onSuccess:(_result,id)=>{
+      client.setQueryData<Conversation[]>(['conversations'],items=>items?.filter(item=>item.id!==id))
+      updateDraft(id,'')
+      setFocusedConversationId(current=>current===id?null:current)
+      client.removeQueries({queryKey:['conversation',id],exact:true})
+      void client.invalidateQueries({queryKey:['conversations']})
+    },
+    onError:()=>pushToast('删除会话失败，请重试。','danger')
+  })
+  const deleteChat=async(id:string,title:string)=>{
+    if(remove.isPending)return
+    if(runSummary.data?.some(run=>run.conversation_id===id&&['pending','running'].includes(run.status))){
+      pushToast('请先中断当前会话的运行，再删除会话。','danger')
+      return
+    }
+    const yes=await confirmAction({
+      title:'删除这个会话？',
+      message:'将删除「'+title+'」及其消息和草稿，已创建的提醒仍会按时入箱。此操作无法撤销。',
+      confirmLabel:'删除会话',destructive:true
+    })
+    if(yes)remove.mutate(id)
+  }
   const activeRun=runSummary.data?.find(item=>['pending','running'].includes(item.status))
   const [preview,setPreview]=useState<string|null>(null)
   const closePreview=useRef<HTMLButtonElement>(null)
@@ -133,7 +158,7 @@ function AppContent(){
   ]:[]
   useEffect(()=>{rpc.onStatus=value=>{setStatus(value);if(value==='connected'){setHadConnection(true);void client.invalidateQueries()}};rpc.connect();return()=>{rpc.onStatus=undefined}},[])
   useEffect(()=>{const key=(event:KeyboardEvent)=>{if(document.querySelector('[role="alertdialog"],.modal[role=dialog]'))return;if(preview){if(event.key==='Escape')setPreview(null);return}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();setPalette(value=>!value)}if(event.key==='Escape')setPalette(false)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[preview])
-  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat queued={queued} open={setView} key={focusedConversationId} input={drafts.get(focusedConversationId || "") || ""} updateDraft={updateDraft} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations target={target} clear={()=>setTarget(undefined)}/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><button ref={closePreview} onClick={()=>setPreview(null)}>关闭详情</button><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
+  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent} deleteChat={deleteChat}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat deleteChat={deleteChat} queued={queued} open={setView} key={focusedConversationId} input={drafts.get(focusedConversationId || "") || ""} updateDraft={updateDraft} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations target={target} clear={()=>setTarget(undefined)}/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><header className="drawer-heading"><strong>任务详情</strong><button className="icon" aria-label="关闭详情" title="关闭详情 (Esc)" ref={closePreview} onClick={()=>setPreview(null)}><X size={17}/></button></header><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
 }
 
 function CommandPalette({commands,close}:{commands:Command[];close():void}){const [term,setTerm]=useState('');const [focused,setFocused]=useState(0);const input=useRef<HTMLInputElement>(null);const previousFocus=useRef<HTMLElement|null>(document.activeElement as HTMLElement|null);useEffect(()=>{input.current?.focus();return()=>previousFocus.current?.focus()},[]);const items=commands.filter(item=>`${item.label} ${item.hint}`.toLowerCase().includes(term.trim().toLowerCase()));useEffect(()=>setFocused(0),[term]);const execute=(item:Command)=>{item.run();close()};const key=(event:React.KeyboardEvent)=>{if(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229)return;if(event.key==='ArrowDown'){event.preventDefault();setFocused(value=>(value+1)%Math.max(1,items.length))}else if(event.key==='ArrowUp'){event.preventDefault();setFocused(value=>(value-1+items.length)%Math.max(1,items.length))}else if(event.key==='Enter'&&items[focused]){event.preventDefault();execute(items[focused])}else if(event.key==='Escape'){event.preventDefault();close()}else if(event.key==='Tab'){const controls=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('input,button'));const first=controls[0],last=controls.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}}};return <div className="modal-back" onMouseDown={event=>{if(event.target===event.currentTarget)close()}}><section className="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title" onKeyDown={key}><h2 id="command-title">操作面板</h2><label className="search-field"><Search size={16}/><input ref={input} value={term} onChange={e=>setTerm(e.target.value)} placeholder="搜索页面或操作" aria-label="搜索页面或操作"/></label><div role="listbox">{items.map((item,index)=><button role="option" aria-selected={focused===index} key={item.id} className={focused===index?'active':''} onMouseEnter={()=>setFocused(index)} onClick={()=>execute(item)}><Zap size={17}/><span>{item.label}</span><small>{item.hint}</small></button>)}{items.length===0&&<p className="palette-empty">没有匹配的操作</p>}</div><footer><span>↑ ↓ 选择</span><span>Enter 执行</span></footer><button className="close-palette" aria-label="关闭" onClick={close}><X size={16}/></button></section></div>}
@@ -207,7 +232,7 @@ function ChatFailure({error,creating,disabled,retry,dismiss,openRun}:{
   </div>
 }
 
-function Chat({queued,open,input,updateDraft,selectConversation,initialConversationId,requestedMode,onOpenRun}:{queued:React.MutableRefObject<{id:string;text:string;mode:'normal'|'plan'}|null>;open(page:'approvals'|'automations'):void;input:string;updateDraft(id:string,text:string,sent?:string):void;selectConversation(id:string|null):void;initialConversationId:string|null;requestedMode:'normal'|'plan'|null;onOpenRun(id:string):void}){
+function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initialConversationId,requestedMode,onOpenRun}:{deleteChat(id:string,title:string):void;queued:React.MutableRefObject<{id:string;text:string;mode:'normal'|'plan'}|null>;open(page:'approvals'|'automations'):void;input:string;updateDraft(id:string,text:string,sent?:string):void;selectConversation(id:string|null):void;initialConversationId:string|null;requestedMode:'normal'|'plan'|null;onOpenRun(id:string):void}){
   const confirmAction=useConfirmAction()
   const qc=useQueryClient();const selected = initialConversationId || ''
   const setSelected = (id:string) => selectConversation(id || null)
@@ -228,7 +253,6 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   const artifacts=useQuery({queryKey:['artifacts',selected],enabled:!!selected,queryFn:()=>rpc.call<{artifacts:Artifact[]}>('artifact.list',{conversation_id:selected,limit:50}).then(x=>x.artifacts)})
   const create=useMutation({mutationFn:(text:string)=>rpc.call<{conversation:Conversation}>('conversation.create',{}),
     onSuccess:()=>{void qc.invalidateQueries({queryKey:['conversations']})}})
-  const remove=useMutation({mutationFn:(id:string)=>rpc.call('conversation.delete',{conversation_id:id}),onSuccess:(_result,id)=>{qc.setQueryData<Conversation[]>(['conversations'],items=>items?.filter(item=>item.id!==id));updateDraft(id,'');if(selected===id)setSelected('');qc.invalidateQueries({queryKey:['conversations']})}})
   const rename=useMutation({mutationFn:(title:string)=>rpc.call('conversation.rename',{conversation_id:selected,title}),onSuccess:()=>{setRenaming(false);qc.invalidateQueries({queryKey:['conversation',selected]});qc.invalidateQueries({queryKey:['conversations']})}})
   const approvals=useQuery(pendingApprovals)
   const sending=useIsMutating({mutationKey:['send',selected]})>0
@@ -300,6 +324,7 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   }
 
   const currentRun=runs.data?.find(item=>['running','pending'].includes(item.status))||runs.data?.[0]
+  const ongoingCount=tasks.data?.filter(item=>['active','blocked'].includes(item.status)).length||0
   const activeTask=tasks.data?.find(item=>['active','blocked','pending'].includes(item.status))||tasks.data?.[0]
 
   // 仅复用欢迎界面，保留原会话 ID、草稿及发送目标。
@@ -312,9 +337,9 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
   return <div className="chat-layout">
 
 
-    <section className="workspace">{temporary&&<TemporaryChat close={()=>setTemporary(false)}/>}{reminder&&<div className="modal-back"><div className="modal" role="dialog" aria-label="确认提醒"><button onClick={()=>setReminder("")}>返回对话</button><ReminderForm phrase={reminder} done={()=>{updateDraft(selected,"",reminder);setReminder("");open("automations")}}/></div></div>}{[rename,remove,interrupt,decidePlan].map((op,i)=>op.error&&<ErrorBox key={i} error={op.error}/>)}
+    <section className="workspace">{temporary&&<TemporaryChat close={()=>setTemporary(false)}/>}{reminder&&<div className="modal-back"><div className="modal" role="dialog" aria-label="确认提醒"><button onClick={()=>setReminder("")}>返回对话</button><ReminderForm phrase={reminder} done={()=>{updateDraft(selected,"",reminder);setReminder("");open("automations")}}/></div></div>}{[rename,interrupt,decidePlan].map((op,i)=>op.error&&<ErrorBox key={i} error={op.error}/>)}
       {selected&&detail.isSuccess&&(messages.length>0||detail.data.conversation.title!=='新对话')&&(
-        <header className="workspace-head"><div>{renaming?<RenameForm initial={detail.data?.conversation.title||''} save={value=>rename.mutate(value)} cancel={()=>setRenaming(false)}/>:<><h2>{detail.data?.conversation.title||'会话'}</h2><small>{sending?'助手正在工作':`${tasks.data?.filter(item=>['active','blocked'].includes(item.status)).length||0} 个持续任务`}</small></>}</div><div className="row-actions"><button className="icon" aria-label="重命名会话" title="重命名" onClick={()=>setRenaming(true)}><Pencil size={15}/></button><button className="icon danger" aria-label="删除会话" title="删除会话" onClick={()=>{void confirmAction({title:'删除这个会话？',message:'会话及其消息将被删除，已创建的提醒仍会按时入箱。此操作无法撤销。',confirmLabel:'删除会话',destructive:true}).then(yes=>{if(yes)remove.mutate(selected)})}}><Trash2 size={16}/></button></div></header>
+        <header className="workspace-head"><div>{renaming?<RenameForm initial={detail.data?.conversation.title||''} save={value=>rename.mutate(value)} cancel={()=>setRenaming(false)}/>:<><h2>{detail.data?.conversation.title||'会话'}</h2>{(sending||ongoingCount>0)&&<small>{sending?'助手正在工作':`${ongoingCount} 个持续任务`}</small>}</>}</div><div className="row-actions"><button className="icon" aria-label="重命名会话" title="重命名" onClick={()=>setRenaming(true)}><Pencil size={15}/></button><button className="icon danger" aria-label="删除会话" title="删除会话" onClick={()=>deleteChat(selected,detail.data?.conversation.title||'会话')}><Trash2 size={16}/></button></div></header>
       )}
       {showWelcome?<div className="messages home-messages">
 
@@ -326,7 +351,7 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
           editor.current?.focus()
         }}/>
       </div>:<>
-      <TaskPanel task={activeTask} run={currentRun} onOpenRun={onOpenRun} recovering={recover.isPending} onRecover={onOpenRun}/>
+      <TaskPanel waiting={!!currentRun && pendingApproval?.run_id===currentRun.id} task={activeTask} run={currentRun} onOpenRun={onOpenRun}/>
       {tasks.error&&<div className="chat-query-error" role="alert">任务进度加载失败。<button onClick={()=>tasks.refetch()}>重试</button></div>}
       <div className="messages" ref={scroll} onScroll={({currentTarget:n})=>{follow.current=n.scrollHeight-n.clientHeight-n.scrollTop<40}} aria-live="polite">{detail.isLoading?<Busy/>:detail.error?<div className="chat-query-error" role="alert">会话加载失败。<button onClick={()=>detail.refetch()}>重试</button></div>:messages.length?<>{start>0&&<button onClick={()=>{
         const node=scroll.current!
@@ -336,7 +361,7 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
       }}>加载更早的消息（剩余 {start} 条）</button>}{messages.slice(start).map((message,index)=>{
         const turn=turns.data?.find(t=>t.message_id===message.message_id)
         return turn?<DirectReminder key={turn.run_id+'-'+turn.version} turn={turn}/>:<MessageBubble key={start+index} message={message} edit={editMessage} disabled={!!input.trim()}/>
-      })}</>:sending?null:<Welcome disabled={!!input.trim()} choose={text=>{updateDraft(selected,text);editor.current?.focus()}}/>}{live&&!(live.status==='completed'&&messages.at(-1)?.role==='assistant'&&messages.at(-1)?.content===live.content)&&<LiveRun live={live}/>} {plan.data?.status==='pending'&&<PlanDecision task={plan.data} pending={decidePlan.isPending} decide={accepted=>decidePlan.mutate(accepted)}/>} {artifacts.data?.map(item=><ArtifactInline key={item.id} artifact={item}/>)}</div>
+      })}</>:sending?null:<Welcome disabled={!!input.trim()} choose={text=>{updateDraft(selected,text);editor.current?.focus()}}/>}{live&&!(live.status==='completed'&&messages.at(-1)?.role==='assistant'&&messages.at(-1)?.content===live.content)&&<LiveRun live={live} approval={pendingApproval}/>} {plan.data?.status==='pending'&&<PlanDecision task={plan.data} pending={decidePlan.isPending} decide={accepted=>decidePlan.mutate(accepted)}/>} {artifacts.data?.map(item=><ArtifactInline key={item.id} artifact={item}/>)}</div>
       {pendingApproval&&<InlineApproval key={pendingApproval.id} approval={pendingApproval} pending={approval.isPending} decide={(yes,scope)=>approval.mutate({id:pendingApproval.id,yes,scope})}/>} {approval.error&&<ErrorBox error={approval.error}/>} {recover.error&&<ErrorBox error={recover.error}/>}
       </>}<div className="composer">
         {(send.error||create.error)&&<ChatFailure
@@ -352,23 +377,81 @@ function Chat({queued,open,input,updateDraft,selectConversation,initialConversat
         {window.koreNext?.desktop&&<button className="temporary-trigger" onClick={()=>setTemporary(true)}>
           <ShieldCheck size={15}/>临时对话
         </button>}
-        <small>Enter 发送 · Shift + Enter 换行</small><button className="primary" disabled={!input.trim()||busy} onClick={submit}>{busy?'运行中':'发送'}</button></div></div>
-      {live?.runId&&live.status==='running'&&<button className="floating-stop" disabled={interrupt.isPending} onClick={()=>{void confirmAction({title:'中断当前运行？',message:'当前执行将停止，恢复前请核对检查点和已执行的操作。',confirmLabel:'中断并保存'}).then(yes=>{if(yes)interrupt.mutate(live.runId)})}}><PauseCircle size={15}/>中断并保存检查点</button>}
+        {live?.runId&&live.status==='running'?
+          <button className="stop-run" title="中断并保存检查点" disabled={interrupt.isPending} onClick={()=>{void confirmAction({title:'中断当前运行？',message:'当前执行将停止，恢复前请核对检查点和已执行的操作。',confirmLabel:'中断并保存'}).then(yes=>{if(yes)interrupt.mutate(live.runId)})}}><PauseCircle size={15}/>中断并保存</button> :
+          <><small>Enter 发送 · Shift + Enter 换行</small><button className="primary" disabled={!input.trim()||busy} onClick={submit}>{busy?'运行中':'发送'}</button></>}
+      </div></div>
     </section>
   </div>
 }
-function TaskPanel({task,run,onOpenRun,onRecover,recovering}:{task?:Task;run?:Run;onOpenRun(id:string):void;onRecover(id:string):void;recovering:boolean}){
+function TaskPanel({task,run,onOpenRun,waiting}:{waiting:boolean;task?:Task;run?:Run;onOpenRun(id:string):void}){
   if(!task&&!run)return null
   const done=task?.steps.filter(step=>step.status==='completed').length||0
   const total=task?.steps.length||0
   const current=task?.steps.find(step=>['active','running','in_progress','blocked'].includes(step.status))||task?.steps.find(step=>step.status==='pending')
-  return <section className="chat-task-panel" aria-label="当前任务进度"><div className="chat-task-heading"><div><strong>{task?.title||'当前运行'}</strong><small>{task&&total?`${done}/${total} 步已完成${current?` · 当前：${current.title}`:''}`:`状态：${statusChinese(task?.status||run?.status||'未知')}`}</small></div><div className="row-actions">{run&&<button onClick={()=>onOpenRun(run.id)}>查看运行 <ChevronRight size={14}/></button>}{run&&['interrupted','failed','cancelled'].includes(run.status)&&<button disabled={recovering} onClick={()=>onRecover(run.id)}><RefreshCw size={14}/>恢复</button>}</div></div>{task&&total>0&&<><progress max={total} value={done} aria-label="任务完成进度"/><ol>{task.steps.map(step=><li key={step.id}><Status value={step.status}/><span>{step.title}</span></li>)}</ol></>}</section>
+  return <section className="chat-task-panel" aria-label="当前任务进度"><div className="chat-task-heading"><div className="task-summary"><strong>{task?.title||'当前运行'}</strong><small data-status={waiting?'waiting':task?.status||run?.status}>{waiting?'等待审批':task&&total?`${done}/${total} 步已完成${current?` · 当前：${current.title}`:''}`:statusChinese(task?.status||run?.status||'未知')}</small></div><div className="row-actions">{run&&<button onClick={()=>onOpenRun(run.id)}>查看运行 <ChevronRight size={14}/></button>}</div></div>{task&&total>0&&<><progress max={total} value={done} aria-label="任务完成进度"/><ol>{task.steps.map(step=><li key={step.id}><Status value={step.status}/><span>{step.title}</span></li>)}</ol></>}</section>
 }
 function RenameForm({initial,save,cancel}:{initial:string;save(value:string):void;cancel():void}){const [value,setValue]=useState(initial);return <form className="rename-form" onSubmit={e=>{e.preventDefault();if(value.trim())save(value.trim())}}><input autoFocus value={value} onChange={e=>setValue(e.target.value)} aria-label="会话标题"/><button className="primary" type="submit">保存</button><button type="button" onClick={cancel}>取消</button></form>}
-const MessageBubble=memo(function MessageBubble({message,edit,disabled}:{message:Message;edit(text:string):void;disabled:boolean}){const [copied,setCopied]=useState("复制");return <article className={`message ${message.role}`}><div className="avatar">{message.role==='user'?'你':message.role==='assistant'?'T':'工具'}</div><div className="message-body">{message.name&&<small>{message.name}</small>}{message.reasoning&&<details><summary>思考过程</summary><pre>{message.reasoning}</pre></details>}<ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content?.replace(/\[memory:([0-9a-f]{32})\]/g,(tag,id)=>message.memory_citations?.some(m=>m.id===id)?'〔记忆〕':tag)||''}</ReactMarkdown>{!!message.memory_citations?.length&&<details><summary>回答明确引用的记忆</summary>{message.memory_citations.map(m=><p key={m.id}>{m.title} · {m.id}</p>)}</details>}{!!message.memory_inputs?.length&&<details><summary>本次提供给模型的记忆</summary>{message.memory_inputs.map(m=><p key={m.id}>{m.title}</p>)}</details>}{message.content&&<div className="message-tools"><button onClick={()=>navigator.clipboard.writeText(message.content!).then(()=>setCopied("已复制"),()=>setCopied("复制失败"))}>{copied}</button>{message.role==='user'&&<button disabled={disabled} onClick={()=>edit(message.content!)}>重新编辑</button>}</div>}</div></article>})
-function LiveRun({live}:{live:LiveRunState}){if(['completed','failed','interrupted'].includes(live.status)&&!live.content&&!live.reasoning&&!live.toolActivity.length)return null;return <article className="message assistant live-message"><div className="avatar">T</div><div className="message-body">{live.reasoning&&<details><summary>正在推理</summary><pre>{live.reasoning}</pre></details>}{live.content?<ReactMarkdown remarkPlugins={[remarkGfm]}>{live.content}</ReactMarkdown>:['starting','running'].includes(live.status)?<div className="thinking"><span/><span/><span/> 正在组织下一步</div>:null}{live.budgetStatus&&<div className="budget-notice">运行预算：{live.budgetStatus}</div>}{live.toolActivity.length>0&&<div className="tool-activity">{live.toolActivity.map(tool=><div key={tool.id}><Status value={tool.status}/><span>{tool.name}</span>{tool.summary&&<small>{tool.summary}</small>}</div>)}</div>}</div></article>}
+const MessageBubble=memo(function MessageBubble({message,edit,disabled}:{message:Message;edit(text:string):void;disabled:boolean}){const [copied,setCopied]=useState("复制")
+  const actions=message.content&&(<div className="message-tools"><button onClick={()=>navigator.clipboard.writeText(message.content!).then(()=>setCopied("已复制"),()=>setCopied("复制失败"))}>{copied}</button>{message.role==='user'&&<button disabled={disabled} onClick={()=>edit(message.content!)}>重新编辑</button>}</div> )
+  if(message.role==='tool'){
+    const label=<><Wrench size={14}/>{message.name?toolLabel(message.name):'工具调用'}</>
+    return message.content ? <details className="tool-result">
+      <summary>{label}<ChevronRight size={14}/></summary>
+      <pre>{message.content}</pre>
+      {actions}
+    </details> : <div className="tool-result">{label}</div>
+  }
+  return <article className={`message ${message.role}`}><div className="avatar">{message.role==='user'?'你':message.role==='assistant'?'T':'系统'}</div><div className="message-body">{message.name&&<small>{message.name}</small>}{message.reasoning&&<details className="reasoning"><summary>思考过程</summary><pre>{message.reasoning}</pre></details>}<ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content?.replace(/\[memory:([0-9a-f]{32})\]/g,(tag,id)=>message.memory_citations?.some(m=>m.id===id)?'〔记忆〕':tag)||''}</ReactMarkdown>{!!message.memory_citations?.length&&<details><summary>回答明确引用的记忆</summary>{message.memory_citations.map(m=><p key={m.id}>{m.title} · {m.id}</p>)}</details>}{!!message.memory_inputs?.length&&<details><summary>本次提供给模型的记忆</summary>{message.memory_inputs.map(m=><p key={m.id}>{m.title}</p>)}</details>}{actions}</div></article>})
+function LiveRun({live,approval}:{live:LiveRunState;approval?:Approval}){
+  const active=['starting','running'].includes(live.status)
+  if(!active&&!live.content&&!live.reasoning&&!live.toolActivity.length)return null
+  const completed=live.toolActivity.filter(tool=>tool.status==='completed')
+  const remaining=live.toolActivity.filter(tool=>tool.status!=='completed')
+  const waiting=active&&approval?.run_id===live.runId
+  const matches=waiting?remaining.filter(item=>item.status==='running'&&item.name===approval.tool_name):[]
+  return <article className="message assistant live-message">
+    <div className="avatar">T</div>
+    <div className="message-body">
+      {live.reasoning&&<details className="reasoning"><summary>思考过程</summary><pre>{live.reasoning}</pre></details>}
+      {live.content?<ReactMarkdown remarkPlugins={[remarkGfm]}>{live.content}</ReactMarkdown>:
+        active&&!waiting&&!remaining.length?<div className="thinking"><span/><span/><span/> 正在组织下一步</div>:null}
+      {live.budgetStatus&&<div className="budget-notice">运行预算：{live.budgetStatus}</div>}
+      {completed.length>0&&<details className="completed-tools">
+        <summary><CheckCircle2 size={15}/>已完成 {completed.length} 项操作<ChevronRight size={14}/></summary>
+        {completed.map(tool=><div key={tool.id} title={tool.name}>
+          {tool.summary?<details><summary>{toolLabel(tool.name)} · 结果摘要</summary><pre>{tool.summary}</pre></details>:toolLabel(tool.name)}
+        </div>)}
+      </details>}
+      {remaining.map(tool=>{
+        const failed=tool.status==='failed'
+        const needsApproval=matches.length===1&&matches[0]===tool
+        return <div key={tool.id} className="live-operation" title={tool.name}>
+          {failed?<XCircle size={15}/>:needsApproval?<ShieldCheck size={15}/>:<Wrench size={15}/>}
+          {failed?'失败':needsApproval?'等待审批':active?'正在执行':'未完成'} · {toolLabel(tool.name)}
+          {failed&&tool.summary&&<pre>{presentRunError(tool.summary)}</pre>}
+        </div>
+      })}
+    </div>
+  </article>
+}
 function ArtifactInline({artifact}:{artifact:Artifact}){return <article className="artifact-inline"><FileOutput size={18}/><div><strong>{artifact.title}</strong><small>{artifact.description||artifact.filename||'Agent 交付物'}</small></div>{artifact.kind==='file'?<a className="button" href={artifactContentUrl(artifact.id)}>下载</a>:<button onClick={()=>artifact.source_url&&openUrl(artifact.source_url)}>打开</button>}</article>}
-function InlineApproval({approval,pending,decide}:{approval:Approval;pending:boolean;decide(yes:boolean,scope:PermissionScope):void}){const [scope,setScope]=useState<PermissionScope>('once');return <section className="inline-approval" role="alert"><div><strong>等待允许：{approvalTitle(approval)}</strong><p>{approval.reason}</p><p>{approvalImpact(approval.tool_name)}</p><details><summary>核对操作参数</summary><pre>{JSON.stringify(approval.arguments,null,2)}</pre></details><small>记住授权仅适用于工具和完整参数都相同的操作；换一个命令或内容需要重新审批。</small></div><div><Select value={scope} onChange={e=>setScope(e.target.value as PermissionScope)} aria-label="允许范围">{(approval.available_scopes||['once']).map(item=><option value={item} key={item}>{permissionScopeLabel(item)}</option>)}</Select><button disabled={pending} onClick={()=>decide(false,'once')}>拒绝</button><button className="primary" disabled={pending} onClick={()=>decide(true,scope)}>允许</button></div></section>}
+function InlineApproval({approval,pending,decide}:{approval:Approval;pending:boolean;decide(yes:boolean,scope:PermissionScope):void}){const [scope,setScope]=useState<PermissionScope>('once')
+  const memory=approval.tool_name==='core_memory_update'
+  return <section className="inline-approval" role="alert">
+    <div>
+      <strong><ShieldCheck size={17}/>{approvalTitle(approval)} · 等待确认</strong>
+      {memory&&<blockquote>{String(approval.arguments.value)}</blockquote>}
+      {approvalReason(approval)&&<p>{approvalReason(approval)}</p>}
+      <p>{approvalImpact(approval.tool_name)}</p>
+      {scope==='once'&&<ReviewOnApproval approval={approval}/>}
+      <details>
+        <summary>核对操作参数</summary>
+        <pre>{JSON.stringify(approval.arguments,null,2)}</pre>
+      </details>
+      {scope!=='once'&&<small>仅对工具和完整参数相同的操作记住授权，内容变化后需重新审批。</small>}
+    </div>
+    <div><Select value={scope} onChange={e=>setScope(e.target.value as PermissionScope)} aria-label="允许范围">{(approval.available_scopes||['once']).map(item=><option value={item} key={item}>{permissionScopeLabel(item)}</option>)}</Select><button disabled={pending} onClick={()=>decide(false,'once')}>拒绝</button><button className="primary" disabled={pending} onClick={()=>decide(true,scope)}>允许</button></div></section>}
 function PlanDecision({task,pending,decide}:{task:Task;pending:boolean;decide(accepted:boolean):void}){return <section className="plan-decision"><header><div><strong>{task.title}</strong><small>计划需要确认后才会进入执行状态</small></div><Status value={task.status}/></header><ol>{task.steps.map(step=><li key={step.id}><span>{step.title}</span>{step.description&&<small>{step.description}</small>}</li>)}</ol>{task.status==='pending'&&<footer><button disabled={pending} onClick={()=>decide(false)}>退回计划</button><button className="primary" disabled={pending} onClick={()=>decide(true)}>接受计划</button></footer>}</section>}
 
 
@@ -411,7 +494,19 @@ function Approvals(){
       <button aria-pressed={history} onClick={()=>{setHistory(true);setPermission(null)}}>审批历史</button>
     </nav>
     {action.error&&<ErrorBox error={action.error}/>}<div className="stack">{source.error&&<button onClick={()=>source.refetch()}>审批加载失败，重试</button>}
-    {items.map(item=><article className="approval" key={item.id}><div><div className="approval-heading"><Status value={item.status}/><code>{item.tool_name}</code></div><h3>{approvalTitle(item)}</h3><p>{item.reason}</p><p>{approvalImpact(item.tool_name)}</p><small>{item.run_id?"任务 "+item.run_id.slice(0,8):item.conversation_id?"会话 "+item.conversation_id.slice(0,8):"归属未知，请先核实"} · {new Date(item.created_at).toLocaleString()}{item.resolution_scope?` · ${permissionScopeLabel(item.resolution_scope)}`:''}</small><dl className="approval-facts">{approvalFacts(item.arguments).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl><details><summary>查看原始参数</summary><pre>{JSON.stringify(item.arguments,null,2)}</pre></details></div>{item.status==='pending'&&<div className="approval-actions"><Select value={scopeFor(item.id)} onChange={e=>setPermission({id:item.id,scope:e.target.value as PermissionScope})} aria-label="允许范围">{(item.available_scopes||['once']).map(scope=><option value={scope} key={scope}>{permissionScopeLabel(scope)}</option>)}</Select><button className="danger" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:false,scope:'once'})}><XCircle size={15}/>拒绝</button><button className="primary" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:true,scope:scopeFor(item.id)})}><CheckCircle2 size={15}/>允许</button></div>}</article>)}</div>
+    {items.map(item=><article className="approval" key={item.id}><div><div className="approval-heading">
+      <h3>{approvalTitle(item)}</h3><Status value={item.status}/>
+      <small>{new Date(item.created_at).toLocaleString()}{item.resolution_scope?` · ${permissionScopeLabel(item.resolution_scope)}`:''}</small>
+    </div>
+    {approvalReason(item)&&<p>{approvalReason(item)}</p>}
+    <p>{approvalImpact(item.tool_name)}</p>
+    {!item.run_id&&!item.conversation_id&&<small>归属未知，请先核实</small>}
+    <dl className="approval-facts">{approvalFacts(item.arguments,item.tool_name).map(([key,value],index)=>
+      <div key={index}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+    {item.status==='pending'&&scopeFor(item.id)==='once'&&<ReviewOnApproval approval={item}/>}
+    <details><summary>查看原始参数</summary>
+      <small>工具标识：{item.tool_name}{item.run_id?` · 任务编号：${item.run_id}`:item.conversation_id?` · 会话编号：${item.conversation_id}`:''}</small>
+      <pre>{JSON.stringify(item.arguments,null,2)}</pre></details></div>{item.status==='pending'&&<div className="approval-actions"><Select value={scopeFor(item.id)} onChange={e=>setPermission({id:item.id,scope:e.target.value as PermissionScope})} aria-label="允许范围">{(item.available_scopes||['once']).map(scope=><option value={scope} key={scope}>{permissionScopeLabel(scope)}</option>)}</Select><button className="danger" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:false,scope:'once'})}><XCircle size={15}/>拒绝</button><button className="primary" disabled={action.isPending} onClick={()=>action.mutate({id:item.id,yes:true,scope:scopeFor(item.id)})}><CheckCircle2 size={15}/>允许</button></div>}</article>)}</div>
     {source.isPending&&<Busy/>}
     {source.isSuccess&&!items.length&&<Empty icon={ShieldCheck} title={history?'暂无审批历史':'没有审批请求'}
       hint={history?'已处理的请求会显示在这里。':'需要确认的工具操作会出现在这里。'}/>}
@@ -462,9 +557,12 @@ function Memory({openRun,openConversation}:{openRun(id:string):void;openConversa
     mutationFn:(id:string)=>window.koreNext!.desktop<string>('task.continue',{id}),
     onSuccess:id=>{void client.invalidateQueries({queryKey:['conversations']});openConversation(id)}
   })
-  const query=useQuery({queryKey:['memory'],queryFn:()=>rpc.call<any>('memory.list',{})});const tasks=useQuery({queryKey:['tasks'],queryFn:()=>rpc.call<{tasks:Task[]}>('task.list',{limit:100}).then(x=>x.tasks)});const [tab,setTab]=useState<'active'|'archived'>('active');const [groups,setGroups]=useState<Record<string,string>>(()=>JSON.parse(localStorage.getItem('timoa-memory-groups')||'{}'))
+  const query=useQuery({queryKey:['memory'],queryFn:()=>rpc.call<any>('memory.list',{})});const tasks=useQuery({queryKey:['tasks'],queryFn:()=>rpc.call<{tasks:Task[]}>('task.list',{limit:100}).then(x=>x.tasks)});const [selectedTab,setTab]=useState<'active'|'archived'|'candidates'>();const [groups,setGroups]=useState<Record<string,string>>(()=>JSON.parse(localStorage.getItem('timoa-memory-groups')||'{}'))
 const [category,setCategory]=useState('')
 const options=['个人信息','行为偏好','长期目标','重要事项','未分类'].map(label=><option key={label}>{label}</option>)
+const candidates:MemoryItem[]=query.data?.candidates||[]
+const active:MemoryItem[]=query.data?.active||[]
+const tab=selectedTab||(!active.length&&candidates.length?'candidates':'active')
 const memories:MemoryItem[]=(query.data?.[tab]||[]).filter((item:MemoryItem)=>!category||(groups[item.id]||'未分类')===category);if(query.isPending)return <Busy/>
 if(query.error)return <button onClick={()=>query.refetch()}>记忆读取失败，重试</button>
   const lastRun=query.data?.maintenance?.last_run_at
@@ -478,18 +576,18 @@ if(query.error)return <button onClick={()=>query.refetch()}>记忆读取失败�
         </div>
         {query.data?.core_entries?.length?<dl className="core-entries">
           {query.data.core_entries.map((entry:any)=><div key={entry.key}>
-            <dt>{entry.key}</dt>
+            <dt>{memoryLabel(entry.key)}</dt>
             <dd>{entry.value}<small>修订 {entry.revision}</small></dd>
           </div>)}
-        </dl>:<p className="core-memory">尚未形成核心记忆。助手整理出的重要事实和偏好会显示在这里。</p>}
+        </dl>:<p className="core-memory">{candidates.length?`有 ${candidates.length} 条记忆待审核。审核通过后，核心偏好会显示在这里。`:'尚未形成核心记忆。助手整理出的重要事实和偏好会显示在这里。'}</p>}
       </section>
       <section>
         <div className="memory-title">
           <h2><Archive size={18}/>长期记忆</h2>
           <div className="memory-tabs">
-            {(['active','archived'] as const).map(key=>
-              <button key={key} aria-pressed={tab===key} className={tab===key?'active':''} onClick={()=>setTab(key)}>
-                {key==='active'?'活跃':'归档'} <span>{query.data?.[key]?.length||0}</span>
+            {(['active','candidates','archived'] as const).map(key=>
+              <button key={key} aria-pressed={tab===key} className={tab===key?'active':''} onClick={()=>{setTab(key);setCategory('')}}>
+                {key==='active'?'活跃':key==='candidates'?'待审核':'归档'} <span>{query.data?.[key]?.length||0}</span>
               </button>
             )}
           </div>
@@ -498,11 +596,20 @@ if(query.error)return <button onClick={()=>query.refetch()}>记忆读取失败�
           </Select></label>
         </div>
 
-        <div className="stack">{memories.map(item=><article className="memory-card" key={item.id}><Status value={item.status}/><h3>{item.title}</h3><p>{item.summary}</p><label>分类 <Select value={groups[item.id]||'未分类'} onChange={e=>{
+        <div className="stack">{memories.map(item=><article className="memory-card" key={item.id+':'+item.revision}>
+          <h3>{item.core_key?memoryLabel(item.core_key):item.title}</h3>
+          <p className="memory-content">{item.content||item.summary}</p>
+          {item.core_key&&item.title!==`Core memory: ${item.core_key}`&&<small>{item.title}</small>}
+          {item.summary!==item.content&&item.summary!=='Proposed core fact or preference'&&<small>{item.summary}</small>}<label>分类 <Select value={groups[item.id]||'未分类'} onChange={e=>{
   const next={...groups,[item.id]:e.target.value}
   localStorage.setItem('timoa-memory-groups',JSON.stringify(next))
   setGroups(next)
-}}>{options}</Select></label><div>来源 · {item.source_type==='run'&&item.source_ref?<button onClick={()=>openRun(item.source_ref!)}>查看来源任务与会话</button>:item.source_ref||'未记录'}</div><small>访问 {item.access_count} 次 · 修订 {item.revision} · {new Date(item.updated_at).toLocaleString()}</small>{window.koreNext?.desktop&&<MemoryActions item={item}/>}{tab==='active'&&<MemoryRevision item={item}/>}</article>)}</div>{!memories.length&&<Empty icon={Brain} title={category?'该分类暂无记忆':tab==='active'?'没有活跃记忆':'没有归档记忆'} hint={category?'试试其他分类，或选择「全部」。':tab==='active'?'任务结束后，助手可能会记下你的偏好和长期目标。':'归档后的记忆会显示在这里。'}/>}
+}}>{options}</Select></label><div>来源 · {item.source_type==='run'&&item.source_ref?<button onClick={()=>openRun(item.source_ref!)}>查看来源任务与会话</button>:item.source_ref||'未记录'}</div><small>访问 {item.access_count} 次 · 修订 {item.revision} · {new Date(item.updated_at).toLocaleString()}</small>{tab==='candidates'&&<CandidateReview item={item} key={JSON.stringify(active.map(row=>row.id))}
+          others={[...active,...candidates].filter(row=>row.id!==item.id&&(
+            row.id===item.supersedes_id||!!item.core_key&&!!row.core_key&&memoryIdentity(item.core_key)===memoryIdentity(row.core_key)
+          ))}/>}
+          {tab!=='candidates'&&window.koreNext?.desktop&&<MemoryActions item={item}/>}
+          {tab!=='archived'&&<MemoryRevision item={item}/>}</article>)}</div>{!memories.length&&<Empty icon={Brain} title={category?'该分类暂无记忆':tab==='active'?'没有活跃记忆':tab==='candidates'?'暂无待审核记忆':'没有归档记忆'} hint={category?'试试其他分类，或选择「全部」。':tab==='active'?'任务结束后，助手可能会记下你的偏好和长期目标。':tab==='candidates'?'助手新提取的记忆会在这里等待确认。':'归档后的记忆会显示在这里。'}/>}
       </section>
       <section>
         <div className="memory-title"><h2><Clock3 size={18}/>持续任务</h2></div>
