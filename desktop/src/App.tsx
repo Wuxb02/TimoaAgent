@@ -10,7 +10,7 @@ import { RecentChats } from './RecentChats'
 import { MemoryRevision, CandidateReview, ReviewOnApproval, memoryIdentity, memoryLabel } from './MemoryRevision'
 import { Today } from './Today'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -64,6 +64,88 @@ function useHostEvents(pushToast:(message:string,tone:Toast['tone'])=>void){
 export default function App(){return <ConfirmProvider><AppContent/></ConfirmProvider>}
 
 // 这里组合导航、会话、运行和审批视图，子页面通过 RPC 与 Host 通信。
+type ChatMode='normal'|'plan'
+type Submission={mode:ChatMode;pending:boolean;error?:Error;planId?:string}
+
+// 创建和发送共用一次提交，页面卸载只影响是否选中新会话。
+function useChatSubmissions(
+  visibleId:string|null,
+  notify:(message:string,tone:Toast['tone'])=>void,
+){
+  const client=useQueryClient()
+  const visible=useRef(visibleId)
+  useLayoutEffect(()=>{visible.current=visibleId},[visibleId])
+  const [drafts,setDrafts] = useState(new Map<string,string>())
+  const updateDraft = useCallback((id:string, text:string, sent?:string) => {
+    setDrafts(previous => {
+      if (sent !== undefined && previous.get(id)?.trim() !== sent) return previous
+      const next = new Map(previous)
+      if (text) next.set(id,text)
+      else next.delete(id)
+      return next
+    })
+  }, [])
+  // 仅转移草稿归属，保留原文，提交成功后再按内容清理。
+  const moveDraft=(id:string,text:string)=>{
+    setDrafts(previous=>{
+      const draft=previous.get('')
+      if(draft?.trim()!==text||previous.has(id))return previous
+      const next=new Map(previous)
+      next.set(id,draft)
+      next.delete('')
+      return next
+    })
+  }
+  const locks=useRef(new Set<string>())
+  const [states,setStates]=useState(new Map<string,Submission>())
+  const change=(id:string,state?:Submission,previousId=id)=>{
+    setStates(previous=>{
+      const next=new Map(previous)
+      next.delete(previousId)
+      if(state)next.set(id,state)
+      return next
+    })
+  }
+  const submit=async(source:string,text:string,mode:ChatMode,onCreated:(id:string)=>void)=>{
+    if(locks.current.has(source))return
+    let id=source
+    locks.current.add(id)
+    change(id,{mode,pending:true})
+    try{
+      if(!id){
+        const {conversation}=await rpc.call<{conversation:Conversation}>('conversation.create',{})
+        id=conversation.id
+        locks.current.delete(source)
+        locks.current.add(id)
+        change(id,{mode,pending:true},source)
+        moveDraft(id,text)
+        onCreated(id)
+        void client.invalidateQueries({queryKey:['conversations']})
+      }
+      const params={conversation_id:id,content:text,mode}
+      const result=await (window.koreNext?.sendChat
+        ?submitDirect(params)
+        :rpc.call<{plan_task_id?:string}>('conversation.send',params))
+      updateDraft(id,'',text)
+      await Promise.all(['private-turns','conversation','tasks','artifacts','conversations'].map(
+        key=>client.invalidateQueries({queryKey:key==='conversations'?[key]:[key,id]})
+      ))
+      change(id,result.plan_task_id?{mode,pending:false,planId:result.plan_task_id}:undefined)
+    }catch(cause){
+      const error=cause instanceof Error?cause:new Error(String(cause))
+      change(id,{mode,pending:false,error})
+      if(id){
+        void client.invalidateQueries({queryKey:['runs',id]})
+        void client.invalidateQueries({queryKey:['conversation',id]})
+      }
+      if(visible.current!==id)notify(chatFailure(error,!id)[0],'danger')
+    }finally{
+      locks.current.delete(id)
+    }
+  }
+  return {drafts,updateDraft,states,submit,dismiss:(id:string)=>change(id)}
+}
+
 function AppContent(){
   const confirmAction=useConfirmAction()
   const [view,setView]=useState<View>('chat');const [status,setStatus]=useState(rpc.status);const [palette,setPalette]=useState(false);const [hadConnection,setHadConnection]=useState(false);const [toasts,setToasts]=useState<Toast[]>([]);const [focusedConversationId,setFocusedConversationId]=useState<string|null>(null);const [focusedRunId,setFocusedRunId]=useState<string|null>(null);const [requestedMode,setRequestedMode]=useState<'normal'|'plan'|null>(null)
@@ -82,18 +164,10 @@ function AppContent(){
     setTarget(id)
     setView('automations')
   }),[])
-  const [drafts,setDrafts] = useState(new Map<string,string>())
-  const updateDraft = useCallback((id:string, text:string, sent?:string) => {
-    setDrafts(previous => {
-      if (sent !== undefined && previous.get(id)?.trim() !== sent) return previous
-      const next = new Map(previous)
-      if (text) next.set(id,text)
-      else next.delete(id)
-      return next
-    })
-  }, [])
   const client=useQueryClient()
-  const queued=useRef<{id:string;text:string;mode:'normal'|'plan'}|null>(null)
+  const submissions=useChatSubmissions(
+    view==='chat'?focusedConversationId||'':null,pushToast
+  )
   const selectRecent=useCallback((id:string)=>{setFocusedConversationId(id);setView("chat")},[])
   const history=useQuery({queryKey:['conversations'],queryFn:async()=>(await rpc.call<{conversations:Conversation[]}>('conversation.list',{limit:200})).conversations})
   const computer=useQuery({queryKey:['computer'],queryFn:()=>rpc.call<{lease?:{busy:boolean;owner_run_id:string}}>('computer.status',{}),refetchInterval:5000})
@@ -110,7 +184,8 @@ function AppContent(){
     mutationFn:(id:string)=>rpc.call('conversation.delete',{conversation_id:id}),
     onSuccess:(_result,id)=>{
       client.setQueryData<Conversation[]>(['conversations'],items=>items?.filter(item=>item.id!==id))
-      updateDraft(id,'')
+      submissions.dismiss(id)
+      submissions.updateDraft(id,'')
       setFocusedConversationId(current=>current===id?null:current)
       client.removeQueries({queryKey:['conversation',id],exact:true})
       void client.invalidateQueries({queryKey:['conversations']})
@@ -158,7 +233,7 @@ function AppContent(){
   ]:[]
   useEffect(()=>{rpc.onStatus=value=>{setStatus(value);if(value==='connected'){setHadConnection(true);void client.invalidateQueries()}};rpc.connect();return()=>{rpc.onStatus=undefined}},[])
   useEffect(()=>{const key=(event:KeyboardEvent)=>{if(document.querySelector('[role="alertdialog"],.modal[role=dialog]'))return;if(preview){if(event.key==='Escape')setPreview(null);return}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();setPalette(value=>!value)}if(event.key==='Escape')setPalette(false)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[preview])
-  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent} deleteChat={deleteChat}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat deleteChat={deleteChat} queued={queued} open={setView} key={focusedConversationId} input={drafts.get(focusedConversationId || "") || ""} updateDraft={updateDraft} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations target={target} clear={()=>setTarget(undefined)}/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><header className="drawer-heading"><strong>任务详情</strong><button className="icon" aria-label="关闭详情" title="关闭详情 (Esc)" ref={closePreview} onClick={()=>setPreview(null)}><X size={17}/></button></header><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
+  return <><div ref={shell} className="app-shell"><aside className="sidebar" aria-label="主导航"><button className="new-chat" aria-label="新对话" onClick={home}><Plus size={18}/>新对话</button>{[nav.slice(0,5),nav.slice(5)].map((group,index)=><nav key={index} aria-label={index?"审批与设置":"常用"}>{group.map(([id,label,Icon])=>{const count=id==='runs'?runningCount:id==='approvals'?approvalCount:0;return <button key={id} aria-label={label} aria-current={view===id?'page':undefined} title={label} className={view===id?'active':''} onClick={()=>id==="chat"?home():setView(id)}><Icon size={19}/><span>{label}</span>{count>0&&<b className="nav-badge" aria-label={`${count} 项待处理`}>{count>99?'99+':count}</b>}</button>})}</nav>)}<button className="palette-trigger" aria-label="打开操作面板" title="操作面板（Ctrl+K）" onClick={()=>setPalette(true)}><Search size={17}/><span>搜索</span></button><RecentChats items={history.data} failed={history.isError} retry={history.refetch} selected={view==="chat"?focusedConversationId:null} setSelected={selectRecent} deleteChat={deleteChat}/><div className={`host-dot ${status}`} role="status" aria-label={`Host ${status}`} title={`Host: ${status}`}/></aside><main>{computer.data?.lease?.busy&&<div className="host-banner">电脑控制中<button onClick={()=>setPreview(computer.data!.lease!.owner_run_id)}>查看任务</button><button className="danger" disabled={stop.isPending||!computer.data.lease.owner_run_id} onClick={()=>stop.mutate(computer.data!.lease!.owner_run_id)}>立即中断</button></div>}{status==='offline'&&<div className="host-banner" role="status"><span/>{hadConnection?'连接已断开，数据可能已过期':'尚未连接'}，正在重连…</div>}{view==='chat'?<Chat deleteChat={deleteChat} submissions={submissions} open={setView} key={focusedConversationId} selectConversation={setFocusedConversationId} initialConversationId={focusedConversationId} requestedMode={requestedMode} onOpenRun={setPreview}/>:view==='runs'?<RunExplorer initialRunId={focusedRunId} onOpenConversation={selectRecent}/>:view==='automations'?<Automations target={target} clear={()=>setTarget(undefined)}/>:view==='approvals'?<Approvals/>:view==='artifacts'?<Artifacts openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:view==='computer'?<Computer/>:view==='memory'?<Memory openConversation={selectRecent} openRun={id=>{setFocusedRunId(id);setView("runs")}}/>:<PreferencesView/>}</main></div>{preview&&<div className="task-mask" onMouseDown={event=>{if(event.target===event.currentTarget)setPreview(null)}}><section role="dialog" aria-modal="true" aria-label="任务详情" className="task-drawer"><header className="drawer-heading"><strong>任务详情</strong><button className="icon" aria-label="关闭详情" title="关闭详情 (Esc)" ref={closePreview} onClick={()=>setPreview(null)}><X size={17}/></button></header><RunExplorer initialRunId={preview} onOpenConversation={id=>{setPreview(null);setFocusedConversationId(id);setView("chat")}}/></section></div>}{palette&&<CommandPalette commands={commands} close={()=>setPalette(false)}/>}<ToastTray items={toasts} dismiss={id=>setToasts(values=>values.filter(item=>item.id!==id))}/></>
 }
 
 function CommandPalette({commands,close}:{commands:Command[];close():void}){const [term,setTerm]=useState('');const [focused,setFocused]=useState(0);const input=useRef<HTMLInputElement>(null);const previousFocus=useRef<HTMLElement|null>(document.activeElement as HTMLElement|null);useEffect(()=>{input.current?.focus();return()=>previousFocus.current?.focus()},[]);const items=commands.filter(item=>`${item.label} ${item.hint}`.toLowerCase().includes(term.trim().toLowerCase()));useEffect(()=>setFocused(0),[term]);const execute=(item:Command)=>{item.run();close()};const key=(event:React.KeyboardEvent)=>{if(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229)return;if(event.key==='ArrowDown'){event.preventDefault();setFocused(value=>(value+1)%Math.max(1,items.length))}else if(event.key==='ArrowUp'){event.preventDefault();setFocused(value=>(value-1+items.length)%Math.max(1,items.length))}else if(event.key==='Enter'&&items[focused]){event.preventDefault();execute(items[focused])}else if(event.key==='Escape'){event.preventDefault();close()}else if(event.key==='Tab'){const controls=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('input,button'));const first=controls[0],last=controls.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}}};return <div className="modal-back" onMouseDown={event=>{if(event.target===event.currentTarget)close()}}><section className="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title" onKeyDown={key}><h2 id="command-title">操作面板</h2><label className="search-field"><Search size={16}/><input ref={input} value={term} onChange={e=>setTerm(e.target.value)} placeholder="搜索页面或操作" aria-label="搜索页面或操作"/></label><div role="listbox">{items.map((item,index)=><button role="option" aria-selected={focused===index} key={item.id} className={focused===index?'active':''} onMouseEnter={()=>setFocused(index)} onClick={()=>execute(item)}><Zap size={17}/><span>{item.label}</span><small>{item.hint}</small></button>)}{items.length===0&&<p className="palette-empty">没有匹配的操作</p>}</div><footer><span>↑ ↓ 选择</span><span>Enter 执行</span></footer><button className="close-palette" aria-label="关闭" onClick={close}><X size={16}/></button></section></div>}
@@ -232,18 +307,32 @@ function ChatFailure({error,creating,disabled,retry,dismiss,openRun}:{
   </div>
 }
 
-function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initialConversationId,requestedMode,onOpenRun}:{deleteChat(id:string,title:string):void;queued:React.MutableRefObject<{id:string;text:string;mode:'normal'|'plan'}|null>;open(page:'approvals'|'automations'):void;input:string;updateDraft(id:string,text:string,sent?:string):void;selectConversation(id:string|null):void;initialConversationId:string|null;requestedMode:'normal'|'plan'|null;onOpenRun(id:string):void}){
+function Chat({deleteChat,submissions,open,selectConversation,initialConversationId,requestedMode,onOpenRun}:{deleteChat(id:string,title:string):void;submissions:ReturnType<typeof useChatSubmissions>;open(page:'approvals'|'automations'):void;selectConversation(id:string|null):void;initialConversationId:string|null;requestedMode:'normal'|'plan'|null;onOpenRun(id:string):void}){
   const confirmAction=useConfirmAction()
   const qc=useQueryClient();const selected = initialConversationId || ''
-  const setSelected = (id:string) => selectConversation(id || null)
+  const {drafts,updateDraft}=submissions
+  const input=drafts.get(selected)||''
+  const submission=submissions.states.get(selected)
+  const busy=!!submission?.pending
+  const sending=busy&&!!selected
 
   const editor = useRef<HTMLTextAreaElement>(null)
-  const [mode,setMode]=useState<'normal'|'plan'>(requestedMode||'normal');const [live,setLive]=useState<LiveRunState|null>(null);const [planTaskId,setPlanTaskId]=useState<string|null>(null);const [renaming,setRenaming]=useState(false)
+  const [mode,setMode]=useState<'normal'|'plan'>(submission?.mode||requestedMode||'normal')
+  const [live,setLive]=useState<LiveRunState|null>(null);const [renaming,setRenaming]=useState(false)
 
   useEffect(() => {
     editor.current?.focus()
   }, [selected])
-  useEffect(()=>{if(requestedMode)setMode(requestedMode)},[requestedMode])
+  useLayoutEffect(()=>{
+    if(sending){
+      setLive({runId:'',content:'',reasoning:'',tools:[],toolActivity:[],status:'starting'})
+    }else setLive(null)
+  },[sending])
+  const previousMode=useRef(requestedMode)
+  useEffect(()=>{
+    if(requestedMode&&previousMode.current!==requestedMode)setMode(requestedMode)
+    previousMode.current=requestedMode
+  },[requestedMode])
 
 
 
@@ -251,18 +340,8 @@ function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initi
   const tasks=useQuery({queryKey:['tasks',selected],enabled:!!selected,queryFn:()=>rpc.call<{tasks:Task[]}>('task.list',{conversation_id:selected,limit:100}).then(x=>x.tasks)})
   const runs=useQuery({queryKey:['runs',selected],enabled:!!selected,queryFn:()=>rpc.call<{runs:Run[]}>('run.list',{conversation_id:selected,limit:20}).then(x=>x.runs)})
   const artifacts=useQuery({queryKey:['artifacts',selected],enabled:!!selected,queryFn:()=>rpc.call<{artifacts:Artifact[]}>('artifact.list',{conversation_id:selected,limit:50}).then(x=>x.artifacts)})
-  const create=useMutation({mutationFn:(text:string)=>rpc.call<{conversation:Conversation}>('conversation.create',{}),
-    onSuccess:()=>{void qc.invalidateQueries({queryKey:['conversations']})}})
   const rename=useMutation({mutationFn:(title:string)=>rpc.call('conversation.rename',{conversation_id:selected,title}),onSuccess:()=>{setRenaming(false);qc.invalidateQueries({queryKey:['conversation',selected]});qc.invalidateQueries({queryKey:['conversations']})}})
   const approvals=useQuery(pendingApprovals)
-  const sending=useIsMutating({mutationKey:['send',selected]})>0
-  const send=useMutation({mutationKey:['send',selected],mutationFn:({id,text,execution=mode}:{id:string;text:string;execution?:"normal"|"plan"})=>{
-    const params={conversation_id:id,content:text,mode:execution}
-    return window.koreNext?.sendChat?submitDirect(params):rpc.call<any>('conversation.send',params)
-  },onMutate:()=>{setLive({runId:'',content:'',reasoning:'',tools:[],toolActivity:[],status:'starting'});setPlanTaskId(null)},onSuccess:async (result,{id,text})=>{
-    updateDraft(id,'',text)
-    if(selected===id)setPlanTaskId(result.plan_task_id||null)
-    await Promise.all([qc.invalidateQueries({queryKey:['private-turns',id]}),qc.invalidateQueries({queryKey:['conversation',id]}),qc.invalidateQueries({queryKey:['conversations']}),qc.invalidateQueries({queryKey:['tasks',id]}),qc.invalidateQueries({queryKey:['artifacts',id]})]);setLive(null)},onError:(_error,{id})=>{setLive(null);void qc.invalidateQueries({queryKey:['runs',id]});void qc.invalidateQueries({queryKey:['conversation',id]})}})
   useEffect(()=>rpc.on('agent.event',(event:any)=>{if(event?.conversation_id===selected)setLive(previous=>reduceAgentEvent(previous,event))}),[selected])
   const runIds = new Set(runs.data?.map(run => run.id))
   if (live?.runId) runIds.add(live.runId)
@@ -270,10 +349,9 @@ function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initi
   const approval=useMutation({mutationFn:({id,yes,scope}:{id:string;yes:boolean;scope:PermissionScope})=>rpc.call(yes?'approval.approve':'approval.deny',{approval_id:id,scope}),onSuccess:()=>qc.invalidateQueries({queryKey:['approvals']})})
   const interrupt=useMutation({mutationFn:(id:string)=>rpc.call('run.interrupt',{run_id:id}),onSuccess:()=>setLive(previous=>previous?{...previous,status:'interrupted'}:null)})
   const recover=useMutation({mutationFn:(id:string)=>rpc.call('run.recover',{run_id:id}),onSuccess:()=>{qc.invalidateQueries({queryKey:['runs',selected]});qc.invalidateQueries({queryKey:['conversation',selected]})}})
-  const pendingPlanId=planTaskId||tasks.data?.find(task=>task.status==='pending')?.id
+  const pendingPlanId=submission?.planId||tasks.data?.find(task=>task.status==='pending')?.id
   const plan=useQuery({queryKey:['task',pendingPlanId],enabled:!!pendingPlanId,queryFn:()=>rpc.call<{task:Task}>('task.get',{task_id:pendingPlanId}).then(x=>x.task)})
   const decidePlan=useMutation({mutationFn:(accepted:boolean)=>rpc.call<{task:Task}>(accepted?'task.plan_accept':'task.plan_reject',{task_id:pendingPlanId}),onSuccess:result=>{qc.setQueryData(['task',pendingPlanId],result.task);qc.invalidateQueries({queryKey:['tasks',selected]})}})
-  const locked=useRef(false)
   const scroll=useRef<HTMLDivElement>(null)
   const follow=useRef(true)
   const editMessage=useCallback((text:string)=>{updateDraft(selected,text);editor.current?.focus()},[selected,updateDraft])
@@ -292,35 +370,19 @@ function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initi
     const node=scroll.current
     if(node&&follow.current)node.scrollTop=node.scrollHeight
   },[live,detail.data,artifacts.data,plan.data])
-  useEffect(()=>{
-    const first=queued.current
-    if(first&&first.id===selected){
-      queued.current=null
-      setMode(first.mode)
-      send.mutate({...first,execution:first.mode})
-    }
-  },[selected])
-  const busy=sending||send.isPending||create.isPending
   const [temporary,setTemporary]=useState(false)
   const [reminder,setReminder]=useState('')
   const submit=()=>{
     const text=input.trim()
-    if(!text||busy||locked.current)return
+    if(!text||busy)return
     if(window.koreNext?.desktop&&mode==='normal'&&(!window.koreNext.sendChat||/^(每天|每周)/.test(text))&&(/^(?:提醒我|提醒\s|设(?:置)?提醒)/.test(text)||/^(?:今天|明天|后天|每天|每周一).*提醒我/.test(text))){
       setReminder(text)
       return
     }
-    locked.current=true
     follow.current=true
-    const release=()=>{locked.current=false}
-    if(selected)send.mutate({id:selected,text},{onSettled:release})
-    else create.mutate(text,{onSuccess:({conversation})=>{
-      const id=conversation.id
-      queued.current={id,text,mode}
-      updateDraft(id,text)
-      updateDraft('','',text)
-      setSelected(id)
-    },onSettled:release})
+    void submissions.submit(selected,text,mode,id=>{
+      if(editor.current)selectConversation(id)
+    })
   }
 
   const currentRun=runs.data?.find(item=>['running','pending'].includes(item.status))||runs.data?.[0]
@@ -329,7 +391,7 @@ function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initi
 
   // 仅复用欢迎界面，保留原会话 ID、草稿及发送目标。
   const emptyChat=detail.isSuccess&&detail.data.conversation.title==='新对话'
-    &&!messages.length&&!busy&&!live&&!send.error&&!pendingApproval&&!pendingPlanId
+    &&!messages.length&&!busy&&!live&&!submission?.error&&!pendingApproval&&!pendingPlanId
     &&tasks.isSuccess&&!activeTask&&runs.isSuccess&&!currentRun
     &&artifacts.isSuccess&&!artifacts.data.length
   const showWelcome=!selected||emptyChat
@@ -364,12 +426,12 @@ function Chat({deleteChat,queued,open,input,updateDraft,selectConversation,initi
       })}</>:sending?null:<Welcome disabled={!!input.trim()} choose={text=>{updateDraft(selected,text);editor.current?.focus()}}/>}{live&&!(live.status==='completed'&&messages.at(-1)?.role==='assistant'&&messages.at(-1)?.content===live.content)&&<LiveRun live={live} approval={pendingApproval}/>} {plan.data?.status==='pending'&&<PlanDecision task={plan.data} pending={decidePlan.isPending} decide={accepted=>decidePlan.mutate(accepted)}/>} {artifacts.data?.map(item=><ArtifactInline key={item.id} artifact={item}/>)}</div>
       {pendingApproval&&<InlineApproval key={pendingApproval.id} approval={pendingApproval} pending={approval.isPending} decide={(yes,scope)=>approval.mutate({id:pendingApproval.id,yes,scope})}/>} {approval.error&&<ErrorBox error={approval.error}/>} {recover.error&&<ErrorBox error={recover.error}/>}
       </>}<div className="composer">
-        {(send.error||create.error)&&<ChatFailure
-          error={send.error??create.error!} creating={!!create.error}
+        {submission?.error&&<ChatFailure
+          error={submission.error} creating={!selected}
           disabled={busy||!input.trim()} retry={submit} openRun={onOpenRun}
-          dismiss={()=>{send.reset();create.reset();editor.current?.focus()}}
+          dismiss={()=>{submissions.dismiss(selected);editor.current?.focus()}}
         />}
-        <textarea readOnly={create.isPending} ref={editor} value={input} onChange={e=>updateDraft(selected,e.target.value)} onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}}} placeholder="说说你的需求，或粘贴需要整理的内容…" aria-label="消息内容"/><div className="composer-row">
+        <textarea readOnly={busy&&!selected} ref={editor} value={input} onChange={e=>updateDraft(selected,e.target.value)} onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}}} placeholder="说说你的需求，或粘贴需要整理的内容…" aria-label="消息内容"/><div className="composer-row">
         <div className="mode-switch" role="group" aria-label="运行模式">
           <button aria-pressed={mode==='normal'} onClick={()=>setMode('normal')}><Zap size={15}/>执行模式</button>
           <button aria-pressed={mode==='plan'} onClick={()=>setMode('plan')}><CheckCircle2 size={15}/>计划模式</button>

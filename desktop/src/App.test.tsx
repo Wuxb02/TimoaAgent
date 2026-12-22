@@ -59,6 +59,80 @@ it('UI-001/008/010/014/015 首页输入与中文确认，只建会话并发送�
   }
 })
 
+it('创建期间切到我的任务，首条消息仍只发送一次且不跳回聊天',async()=>{
+  let finish!:(result:object)=>void
+  const pending=new Promise(resolve=>{finish=resolve})
+  const call=start(method=>method==='conversation.create'?pending:undefined)
+  type('准备明天的周报')
+  fireEvent.click(screen.getByText('发送'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('conversation.create',{}))
+  click('我的任务')
+  await act(async()=>finish({conversation:{id:'new'}}))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('conversation.send',{
+    conversation_id:'new',content:'准备明天的周报',mode:'normal'
+  }))
+  expect(screen.getByLabelText('我的任务').getAttribute('aria-current')).toBe('page')
+  click('新对话')
+  expect(input().value).toBe('')
+  expect(call.mock.calls.filter(([name])=>name==='conversation.send')).toHaveLength(1)
+})
+
+it('切页后创建失败，提示错误并保留首页草稿',async()=>{
+  let fail!:(error:Error)=>void
+  const pending=new Promise((_,reject)=>{fail=reject})
+  const call=start(method=>method==='conversation.create'?pending:undefined)
+  type('保留原文')
+  fireEvent.click(screen.getByText('发送'))
+  click('我的任务')
+  await act(async()=>fail(Error('offline')))
+  await screen.findByText('未能创建对话')
+  click('新对话')
+  expect(input().value).toBe('保留原文')
+  expect(screen.getByText('重新创建')).toBeTruthy()
+  expect(call.mock.calls.some(([name])=>name==='conversation.send')).toBe(false)
+})
+
+it('后台首发结果未知，保留新会话原文和其他会话草稿，重新打开不重发',async()=>{
+  let finish!:(result:object)=>void
+  const pending=new Promise(resolve=>{finish=resolve})
+  const call=start(method=>{
+    if(method==='conversation.create')return pending
+    if(method==='conversation.list')return {conversations:[conversation,{...conversation,id:'new',title:'周报对话'}]}
+    if(method==='conversation.send')throw Error('timeout')
+  })
+  type('  周报  ')
+  fireEvent.click(screen.getByText('发送'))
+  fireEvent.click(await screen.findByText('昨日对话'))
+  type('另一个草稿')
+  await act(async()=>finish({conversation:{id:'new'}}))
+  await screen.findByText('暂时无法确认发送结果')
+  expect(input().value).toBe('另一个草稿')
+  fireEvent.click(screen.getByText('周报对话'))
+  expect(input().value).toBe('  周报  ')
+  expect(screen.getByText('重新发送当前草稿')).toBeTruthy()
+  expect(call.mock.calls.filter(([name])=>name==='conversation.send')).toHaveLength(1)
+})
+
+it('桌面创建期间离开再返回，保持提交锁和原计划模式，只调用一次直接发送',async()=>{
+  let finish!:(result:object)=>void
+  const pending=new Promise(resolve=>{finish=resolve})
+  const sendChat=vi.fn().mockResolvedValue({active:false})
+  vi.stubGlobal('koreNext',{sendChat,desktop:async(method:string)=>method==='chat.pending'?0:{items:[]}})
+  const call=start(method=>method==='conversation.create'?pending:undefined)
+  fireEvent.click(screen.getByText('计划模式'))
+  type('做计划')
+  fireEvent.click(screen.getByText('发送'))
+  click('我的任务')
+  click('新对话')
+  fireEvent.keyDown(input(),{key:'Enter'})
+  await act(async()=>finish({conversation:{id:'new'}}))
+  expect(sendChat).toHaveBeenCalledWith({conversation_id:'new',content:'做计划',mode:'plan'})
+  expect(sendChat).toHaveBeenCalledTimes(1)
+  expect(call.mock.calls.filter(([name])=>name==='conversation.create')).toHaveLength(1)
+  expect(call.mock.calls.some(([name])=>name==='conversation.send')).toBe(false)
+  expect(input().value).toBe('')
+})
+
 it('UI-007/009/013/043 搜索进入会话，隔离审批和草稿，重新编辑',async()=>{
   start()
   await screen.findByText('昨日对话')
