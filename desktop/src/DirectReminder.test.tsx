@@ -27,9 +27,11 @@ it('审批绑定当前版本且纯文本展示，审批前不创建',async()=>{
 it('修改后先重审，放弃编辑不写入',async()=>{
   const call=start(turn)
   fireEvent.click(screen.getByText('修改参数'))
+  fireEvent.change(screen.getByLabelText('提醒内容'),{target:{value:'应丢弃'}})
   fireEvent.click(screen.getByText('放弃修改'))
   expect(call).not.toHaveBeenCalled()
   fireEvent.click(screen.getByText('修改参数'))
+  expect((screen.getByLabelText('提醒内容') as HTMLTextAreaElement).value).toBe(turn.args.message)
   fireEvent.change(screen.getByLabelText('提醒内容'),{target:{value:'已更新'}})
   fireEvent.change(screen.getByLabelText('时间（含偏移）'),{target:{value:'2030-02-01T13:00:00+08:00'}})
   fireEvent.click(screen.getByText('更新并重新审批'))

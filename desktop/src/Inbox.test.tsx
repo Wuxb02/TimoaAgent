@@ -218,3 +218,19 @@ it('筛选时区保留当前值，选定后恢复完整列表',async()=>{
   expect(select.value).toBe('America/New_York')
   expect(select.options.length).toBeGreaterThan(100)
 })
+
+it('过期时间在表单内提示，修正后才能进入确认步骤',async()=>{
+  const desktop=start(<ReminderForm done={()=>{}}/>)
+  await waitFor(()=>expect(desktop).toHaveBeenCalledWith('reminder.preferences.get',{}))
+  fireEvent.change(screen.getByLabelText('提醒内容'),{target:{value:'喝水'}})
+  const time=screen.getByLabelText('提醒时间')
+  fireEvent.change(time,{target:{value:'2000-01-01T09:00'}})
+  expect(screen.getByRole('alert').textContent).toContain('时间已过')
+  const create=screen.getByText('创建提醒') as HTMLButtonElement
+  expect(create.disabled).toBe(true)
+  fireEvent.change(time,{target:{value:'2099-01-01T09:00'}})
+  await waitFor(()=>expect(create.disabled).toBe(false))
+  fireEvent.click(create)
+  expect(screen.getByRole('alertdialog')).toBeTruthy()
+  expect(desktop).not.toHaveBeenCalledWith('reminder.create',expect.anything())
+})

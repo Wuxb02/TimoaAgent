@@ -47,7 +47,7 @@ function preview(message:string){
   return points.length>120?points.slice(0,119).join('')+'…':line
 }
 
-export function ReminderSummary({open}:{open():void}){
+export function ReminderSummary({open}:{open(id?:string):void}){
   const day=new Date()
   const due_from=day.setHours(0,0,0,0)
   const due_until=day.setDate(day.getDate()+1)
@@ -61,9 +61,9 @@ export function ReminderSummary({open}:{open():void}){
   const [inbox,plans]=query.data
   const today=plans.items.filter(item=>new Date(item.due_at).toDateString()===new Date().toDateString()).sort((a,b)=>a.due_at-b.due_at)
   return <>
-    {!!inbox.items.length&&<button onClick={open}><strong>待处理提醒 · {inbox.items.length}{inbox.cursor?'＋':''}</strong>{preview(inbox.items[0].message)}</button>}
-    {plans.cursor&&<button onClick={open}>今日超过 100 项，查看全部提醒</button>}
-    {today.map(item=><button key={item.id} onClick={open}><strong>{new Date(item.due_at).toLocaleTimeString()}</strong>{preview(item.message)}</button>)}
+    {!!inbox.items.length&&<button onClick={()=>open()}><strong>待处理提醒 · {inbox.items.length}{inbox.cursor?'＋':''}</strong><span>{preview(inbox.items[0].message)}</span><ChevronRight size={16}/></button>}
+    {plans.cursor&&<button onClick={()=>open()}>今日超过 100 项，查看全部提醒</button>}
+    {today.map(item=><button key={item.id} onClick={()=>open(item.id)}><strong>{new Date(item.due_at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</strong><span>{preview(item.message)}</span><ChevronRight size={16}/></button>)}
   </>
 }
 
@@ -117,13 +117,14 @@ export function ReminderForm({done,item,phrase}:{done():void;item?:Item;phrase?:
   const timezone=zone||prefs.data?.timezone||Intl.DateTimeFormat().resolvedOptions().timeZone
   const times=choices(local,timezone)
   const run_at=times.length===1?times[0]:choice
+  const past=!!run_at&&Date.parse(run_at)<=Date.now()
   const create=useMutation({mutationFn:async()=>{
     if(!phrase&&!item)await call('reminder.preferences.update',{timezone})
     return call('reminder.create',{message,run_at,timezone,repeat,replace_id:item?.id})
   },onSuccess:done})
   return <form className="reminder-form" onSubmit={async event=>{
     event.preventDefault()
-    if(times.includes(run_at)&&await confirm({title:item?'确认替换原提醒？':'确认提醒时间和内容？',message:run_at+' · '+timezone+' · '+rule+' · '+message,confirmLabel:'确认提醒'}))create.mutate()
+    if(!past&&message.trim()&&times.includes(run_at)&&await confirm({title:item?'确认替换原提醒？':'确认提醒时间和内容？',message:run_at+' · '+timezone+' · '+rule+' · '+message,confirmLabel:'确认提醒'}))create.mutate()
   }}>
     {phrase&&!parsed&&<p>请补全提醒时间、内容和重复规则。不会发送给模型。</p>}
     <label>提醒内容<textarea required value={message} onChange={e=>setMessage(e.target.value)}/></label>
@@ -132,13 +133,15 @@ export function ReminderForm({done,item,phrase}:{done():void;item?:Item;phrase?:
     {repeat!=="once"&&<small>停机期间错过多次只补一次，夏令时不存在的时刻跳过。</small>}
     <TimezoneSelect label={item||phrase?"时区":"默认时区"} value={timezone}
       onChange={next=>{setChoice('');setZone(next)}}/>
+    {past&&<span role="alert">时间已过，请选择未来的提醒时间。</span>}
     {local&&!times.length&&<span role="alert">该时区没有这个本地时间，请重新选择。</span>}
     {times.length>1&&<label>重复时段，请选择偏移<Select required value={choice} onChange={e=>setChoice(e.target.value)}>
       <option value="">选择偏移</option>{times.map(t=><option key={t}>{t}</option>)}
     </Select></label>}
     <small>仅保存在本机，不使用模型。已取消和已处理的记录会保留在历史中。</small>
-    <button className="primary" disabled={create.isPending||!message.trim()||!times.includes(run_at)||!prefs.isSuccess}>{item?"保存修改":"创建提醒"}</button>
-    {(create.error||prefs.error)&&<p role="alert">{errorText((create.error||prefs.error)!)}</p>}
+    <button className="primary" disabled={past||create.isPending||!message.trim()||!times.includes(run_at)||!prefs.isSuccess}>{item?"保存修改":"创建提醒"}</button>
+    {prefs.error&&<button type="button" onClick={()=>prefs.refetch()}>提醒设置读取失败，重试</button>}
+    {create.error&&<p role="alert">{errorText(create.error)}</p>}
   </form>
 }
 
@@ -194,7 +197,8 @@ export function Inbox({target,clear}:{target?:string;clear?:()=>void}={}){
       </button>
     </div>
     {target&&current?.read_at==null&&current?.notification_id===readId&&readError&&<p role="alert">未能标为已读，请使用下方按钮重试。</p>}
-    {(preference.error||focused.error)&&<p role="alert">无法更新提醒，请检查本机服务。</p>}
+    {preference.error&&<p role="alert">未能更新通知预览设置，请重试。</p>}
+    {target&&focused.error&&<p role="alert">未能读取这条提醒。<button onClick={()=>focused.refetch()}>重试</button></p>}
     {form&&<ReminderForm key={editing?.id} item={editing} done={()=>{setForm(false);clear?.();setTab('scheduled');void refresh()}}/>}
     {target?<div className="inbox-back"><button onClick={clear}><ArrowLeft size={15}/>返回收件箱</button>提醒详情</div>:
     <div className="inbox-tabs" role="group" aria-label="筛选提醒">{Object.entries({unresolved:'待处理',scheduled:'待提醒',paused:'已暂停',blocked:'异常','':'全部历史'}).map(([value,name])=>

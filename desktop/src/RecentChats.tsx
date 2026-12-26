@@ -18,10 +18,27 @@ export const RecentChats=memo(function RecentChats({items,failed,retry,selected,
   const visible = ordered.filter(item => item.title.toLowerCase().includes(filter.trim().toLowerCase()))
   return <section className="recent" aria-label="会话列表">
     <strong>最近对话</strong>
-      <input className="history-search" type="search" placeholder="搜索会话标题" aria-label="搜索会话标题" value={filter} onChange={event=>setFilter(event.target.value)}/>
-      <div className="conversation-scroll">{!items&&!failed&&<p>读取中…</p>}{failed&&<button onClick={()=>retry()}>会话读取失败，重试</button>}{visible.map(item=><div className={`conversation-row ${selected===item.id?'selected':''}`} key={item.id}><button aria-current={selected===item.id?'true':undefined} onClick={()=>{setSelected(item.id)}}><span>{item.title}</span></button><button aria-label={pinned.includes(item.id)?'取消置顶':'置顶会话'} title={pinned.includes(item.id)?'取消置顶':'置顶会话'} onClick={()=>pin(item.id)}>{pinned.includes(item.id)?<PinOff size={13}/>:<Pin size={13}/>}</button>
-        <button aria-label={`删除会话：${item.title}`} title="删除会话" onClick={()=>deleteChat(item.id,item.title)}><Trash2 size={14}/></button>
-      </div>)}{items&&!failed&&filter&&!visible.length&&<p>没有匹配的会话</p>}</div>
-
+    <input className="history-search" type="search" placeholder="搜索会话标题" aria-label="搜索会话标题"
+      value={filter} onChange={event=>setFilter(event.target.value)}/>
+    <div className="conversation-scroll">
+      {!items&&!failed&&<p role="status">读取中…</p>}
+      {failed&&<button onClick={()=>retry()}>会话读取失败，重试</button>}
+      {visible.map(item=>{
+        const fixed=pinned.includes(item.id)
+        const pinLabel=fixed?'取消置顶':'置顶会话'
+        return <div className={'conversation-row'+(selected===item.id?' selected':'')} key={item.id}>
+          <button aria-current={selected===item.id?'true':undefined} title={item.title} onClick={()=>setSelected(item.id)}>
+            <span>{item.title}</span>
+          </button>
+          <button aria-label={pinLabel} title={pinLabel} className={fixed?'pinned':''} onClick={()=>pin(item.id)}>
+            {fixed?<PinOff size={14}/>:<Pin size={14}/>}
+          </button>
+          <button aria-label={'删除会话：'+item.title} title="删除会话" onClick={()=>deleteChat(item.id,item.title)}>
+            <Trash2 size={14}/>
+          </button>
+        </div>
+      })}
+      {items&&!failed&&!visible.length&&<p role="status">{filter?'没有匹配的会话':'暂无对话'}</p>}
+    </div>
   </section>
 })

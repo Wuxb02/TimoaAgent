@@ -9,21 +9,23 @@ function fixtures() {
   const today = new Date().toISOString()
   const populated = location.search === '?agenda'
   const data = {
-    experiments:[],providers:[],entries:[],skills:[],active:[],archived:[],tasks:[],
+    experiments:[],providers:[{provider:'openai',label:'OpenAI',model:'demo'}],entries:[],skills:[],active:[],archived:[],tasks:[],
+    candidates:populated?[{id:'memo',revision:1,status:'candidate',title:'沟通偏好',content:'每周五用中文整理本周进展和下周待办。',access_count:0,updated_at:today}]:[],
+    platform:'darwin',runtime:'macOS',permissions:{accessibility:'required',screen_recording:'granted'},
     trace:{run_id:'r',status:'interrupted',conversation_id:'999',started_at:today},events:[],usage_summary:{},
     artifacts:[{id:'f',title:'本周总结',kind:'file',size_bytes:512,created_at:today,run_id:'r'}],conversation:{title:'对话 999'},
     messages:Array.from({length:1000},(_,i)=>({role:'user',content:'第 '+i+' 条消息'})),
     conversations:Array.from({length:1000},(_,i)=>({id:String(i),title:'对话 '+i,message_count:1})),
     approvals:populated?[{id:'a',ui_scope:'desktop',status:'pending',created_at:today,tool_name:'write_file',arguments:{path:'周报'},reason:'保存文件'}]:[],
     automations:populated?[{id:'s',schedule:{kind:'once',run_at:today,timezone:'Asia/Shanghai'},title:'准备明日会议',status:'active',next_run_at:today}]:[],
-    runs:populated?[{id:'r',user_message:'整理昨日资料',status:'interrupted'}]:[]
+    runs:populated?[{id:'r',created_at:today,user_message:'整理昨日资料',status:'interrupted'}]:[]
   }
   data.messages[999].content=['| 列 | 内容 |','|---|---|','| 数据 | '+'长'.repeat(500)+' |','','~~~js','x'.repeat(1200),'~~~'].join('\n')
   const Socket=window.WebSocket
   window.WebSocket = class {
     static OPEN=1
     readyState=1
-    constructor(url,...args){if(!new URL(url).pathname.endsWith("/rpc"))return new Socket(url,...args);window.emitDelta=delta=>this.onmessage({data:JSON.stringify({method:"agent.event",params:{type:"assistant_delta",run_id:"test",conversation_id:"999",delta}})});setTimeout(()=>this.onopen(),0)}
+    constructor(url,...args){if(!new URL(url).pathname.endsWith("/rpc"))return new Socket(url,...args);window.emitDelta=(delta,type="assistant_delta")=>this.onmessage({data:JSON.stringify({method:"agent.event",params:{type,run_id:"test",conversation_id:"999",delta}})});setTimeout(()=>this.onopen(),0)}
     send(payload){
       const {id,method}=JSON.parse(payload)
       if(method==='conversation.send'){
@@ -62,7 +64,12 @@ async function smoke(){
   else await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
   ipcMain.handle('timoa-desktop',async(_event,method)=>{
     if(method==='inbox.watch'){await new Promise(resolve=>setTimeout(resolve,5000));return 'sample'}
-    if(method==='permissions.list')return []
+    if(method==='permissions.list'||method==='chat.turns')return []
+    if(method==='chat.pending')return 0
+    if(method==='chat.submit'){
+      await new Promise(resolve=>setTimeout(resolve,600))
+      return {status:'completed',active:false}
+    }
     if(method==='memory.enabled')return true
     return {items:[],cursor:null,status:'ok'}
   })
@@ -83,6 +90,7 @@ async function smoke(){
   })`)
   const capture=async name=>{
     if(process.env.UI_SCREENSHOTS){
+      await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
       const page=await win.webContents.capturePage()
       writeFileSync(join(process.env.UI_SCREENSHOTS,name+'.png'),page.resize({width:win.getContentSize()[0]}).toPNG())
     }
@@ -113,6 +121,18 @@ async function smoke(){
       console.log('Vite CSS + TSX HMR OK')
     }
     await capture(theme)
+    await evaluate("document.querySelector('.palette-trigger').click()")
+    await wait("document.querySelector('.command-palette input')")
+    await capture(theme+'-搜索')
+    await evaluate("document.querySelector('.command-palette input').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}))")
+    await wait("document.querySelector('.command-palette [aria-selected=true]')?.innerText.includes('对话 999')")
+    assert.ok(await evaluate(`(()=>{
+      const item=document.querySelector('.command-palette [aria-selected=true]').getBoundingClientRect()
+      const box=document.querySelector('.command-palette [role=listbox]').getBoundingClientRect()
+      return item.top>=box.top-1&&item.bottom<=box.bottom+1
+    })()`))
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
+    await wait("!document.querySelector('.command-palette')")
     if(theme!=='system'){
       await evaluate("const trigger=document.querySelector('.today > button:last-child');trigger.focus();trigger.click()")
       await wait("document.querySelector('.task-drawer .run-detail-header')")
@@ -156,6 +176,7 @@ async function smoke(){
       return editor.width>dialog.clientWidth*.85 && editor.bottom<footer.top &&
         footer.bottom<=innerHeight && dialog.scrollWidth<=dialog.clientWidth
     })()`))
+    await capture(theme+'-临时对话')
     await evaluate("document.querySelector('.temporary-chat footer button').click()")
     await wait("!document.querySelector('.temporary-chat')")
     const history=await evaluate(`(async()=>{
@@ -180,10 +201,16 @@ async function smoke(){
     assert.ok(history.gap<2 && history.drift<2)
     await capture(theme+'-对话')
     assert.ok(await evaluate("document.querySelector('.messages').scrollWidth<=document.querySelector('.messages').clientWidth+1"))
+    assert.ok(await evaluate("document.querySelector('.jump-latest')!==null"))
     if(theme==='light'){
       const perf=await evaluate('('+measure.toString()+')()')
       console.log('本地交互',perf)
       assert.ok(perf.follow && perf.pinned)
+    }
+    else {
+      await evaluate("document.querySelector('.jump-latest').click()")
+      await wait("!document.querySelector('.jump-latest')")
+      assert.ok(await evaluate("(()=>{const n=document.querySelector('.messages');return n.scrollHeight-n.scrollTop-n.clientHeight<2})()"))
     }
     for(const page of ['我的任务','提醒与日程','我的成果','我的记忆','审批','电脑','设置','今天']){
       await evaluate(`document.querySelector('[aria-label="${page}"]').click()`)
@@ -194,12 +221,29 @@ async function smoke(){
       console.log(page,clipped)
       if(page==='设置')assert.equal(await evaluate("document.querySelector('.page-head select').value"),theme)
       await capture(theme+'-'+page)
+      if(page==='提醒与日程'){
+        await evaluate("document.querySelector('.schedule-bar button').click()")
+        await wait("document.querySelector('#automation-title')")
+        assert.ok(await evaluate("document.activeElement===document.querySelector('.automation-form input')"))
+        await capture(theme+'-定时表单')
+        await evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
+        await wait("!document.querySelector('#automation-title')")
+      }
       if(page==='设置'||page==='审批'){
-        const count=await evaluate("document.querySelectorAll('.view-options button').length")
+        const selector=page==='设置'?'.settings-nav button':'.view-options button'
+        const count=await evaluate("document.querySelectorAll('"+selector+"').length")
         assert.equal(count,page==='设置'?3:2)
         for(let i=1;i<count;i++){
-          await evaluate("document.querySelectorAll('.view-options button')["+i+"].click()")
-          await wait("document.querySelectorAll('.view-options button')["+i+"].ariaPressed==='true'")
+          await evaluate("document.querySelectorAll('"+selector+"')["+i+"].click()")
+          await wait("document.querySelectorAll('"+selector+"')["+i+"].ariaPressed==='true'")
+          if(page==='设置'&&i===2){
+            await evaluate("document.querySelectorAll('.settings-page .view-options button')[1].click()")
+            await wait("document.querySelector('.governance .rsi-panel')")
+            await capture(theme+'-知识')
+            await evaluate("document.querySelector('.settings-page .view-options button').click()")
+            await wait("!document.querySelector('.extension-columns').closest('[hidden]')")
+          }
+          await capture(theme+'-'+page+i)
           assert.ok(await evaluate("document.querySelector('.page-body').scrollWidth<=document.querySelector('.page-body').clientWidth+2"),page)
         }
       }
@@ -210,6 +254,14 @@ async function smoke(){
   await wait("document.querySelector('.approval-window footer button')")
   assert.ok(await evaluate("document.querySelector('.approval-window section').getBoundingClientRect().bottom<=document.querySelector('footer').getBoundingClientRect().top"))
   await capture('独立审批')
+  win.setContentSize(380,300)
+  await evaluate("document.querySelector('.approval-window details').open=true")
+  await wait("innerWidth===380")
+  assert.ok(await evaluate(`(()=>{
+    const footer=document.querySelector('.approval-window footer')
+    return footer.getBoundingClientRect().bottom<=innerHeight&&footer.scrollWidth<=footer.clientWidth&&
+      document.querySelector('.approval-window section').getBoundingClientRect().bottom<=footer.getBoundingClientRect().top
+  })()`))
   if(vite)await vite.close()
   else server.close()
   assert.deepEqual(errors,[])
@@ -239,6 +291,8 @@ async function measure(){
   const delta=await samples(()=>window.emitDelta('计算中 '))
   const follow=node.scrollHeight-node.clientHeight-node.scrollTop<2
   const complete=document.querySelector('.live-message p').textContent
+  window.emitDelta('','agent_completed')
+  await frame()
   if(complete!=='正在整理'+'计算中 '.repeat(100).trimEnd())throw Error('流式内容不一致')
   const editor=document.querySelector('.composer textarea')
   const write=value=>{
@@ -257,7 +311,7 @@ async function measure(){
   const pages=['今天','我的任务','提醒与日程','我的成果','我的记忆']
   const navigation=await samples(i=>document.querySelector('[aria-label="'+pages[i%5]+'"]').click())
   const click=await samples(()=>{
-    const button=document.querySelector('.conversation-row button:last-child')
+    const button=document.querySelector('.conversation-row button:nth-child(2)')
     button.click()
   })
   return {delta,navigation,click,feedback,pinned,follow}

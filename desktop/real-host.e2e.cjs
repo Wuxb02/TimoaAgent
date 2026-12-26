@@ -33,7 +33,7 @@ async function test(){
     throw Error('等待超时 '+code+' '+(await js('document.body.innerText.slice(0,250)')))
   }
   const click=async label=>{
-    const expr='Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==='+JSON.stringify(label)+'&&!b.disabled)'
+    const expr='Array.from(document.querySelectorAll("button")).find(b=>(b.getAttribute("aria-label")||b.textContent.trim())==='+JSON.stringify(label)+'&&!b.disabled)'
     await wait(expr)
     await js(expr+'.click()')
   }
@@ -206,16 +206,17 @@ async function test(){
   await click('后台样例')
   await wait("document.querySelector('.messages')?.innerText.includes('Published artifact')")
   await send('故障样例')
-  await wait("document.body.innerText.includes('预期联调故障')")
-  await click('查看运行')
+  await wait("document.querySelector('.chat-failure')?.innerText.includes('任务执行失败')")
+  await click('查看任务')
+  await wait("document.querySelector('.task-drawer')?.innerText.includes('预期联调故障')")
   await wait("document.querySelector('.task-drawer')?.innerText.includes('检查点保存于')")
   await click('关闭详情')
   await send('中断样例')
-  await wait("document.querySelector('.floating-stop')")
-  await js("document.querySelector('.floating-stop').click()")
+  await wait("document.querySelector('.composer .stop-run')")
+  await js("document.querySelector('.composer .stop-run').click()")
   await wait("document.querySelector('[role=alertdialog] .primary')")
   await js("document.querySelector('[role=alertdialog] .primary').click()")
-  await wait("!document.querySelector('.floating-stop')")
+  await wait("!document.querySelector('.composer .stop-run')")
   await click('我的任务')
   await wait("document.querySelector('.run-detail')?.innerText.includes('已中断')")
   await wait("document.querySelector('.run-detail')?.innerText.includes('检查点保存于')")

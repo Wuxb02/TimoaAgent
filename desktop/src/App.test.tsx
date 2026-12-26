@@ -225,7 +225,7 @@ it('UI-035/036 设置通知与本地记忆分组，页面切换后保留',async(
   expect(screen.getByLabelText('从')).toBeTruthy()
   fireEvent.click(screen.getByText('扩展与知识'))
   fireEvent.click(screen.getByText('知识审核与实验'))
-  await screen.findByText(/规则 · candidate/)
+  await screen.findByText(/规则 · 待审核/)
   await screen.findByText(/学习 · Spec/)
   fireEvent.click(screen.getByText('扩展管理'))
   click('我的记忆')
@@ -488,6 +488,9 @@ it('扩展配置预览隐藏环境变量值，切换知识页保留表单',async
   fireEvent.click(screen.getByText('新建 MCP 服务'))
   fireEvent.change(screen.getByLabelText('服务名称'),{target:{value:'test-server'}})
   fireEvent.change(screen.getByLabelText('命令'),{target:{value:'example'}})
+  fireEvent.change(screen.getByLabelText('环境变量'),{target:{value:'TOKEN'}})
+  expect(screen.getByText(/环境变量每行/)).toBeTruthy()
+  expect((screen.getByText('添加 MCP') as HTMLButtonElement).disabled).toBe(true)
   fireEvent.change(screen.getByLabelText('环境变量'),{target:{value:'TOKEN=sample=value'}})
   const preview=screen.getByText('配置预览').closest('details')!
   expect(preview.textContent).toContain('TOKEN')
@@ -743,4 +746,229 @@ it('同一称呼存在冲突时需明确确认替换，拒绝只隔离候选',as
     memory_id:'new',candidate_revision:2,
   })))
   expect(call).not.toHaveBeenCalledWith('memory.approve',expect.anything())
+})
+
+it('操作面板优先展示页面，支持键盘循环、输入法和关闭按钮',async()=>{
+  start()
+  await screen.findByText('昨日对话')
+  const trigger=screen.getByLabelText('打开操作面板')
+  trigger.focus()
+  fireEvent.click(trigger)
+  const search=screen.getByRole('combobox')
+  const options=screen.getAllByRole('option')
+  expect(options.at(-1)?.textContent).toContain('昨日对话')
+  expect(options.at(-2)?.textContent).toContain('打开设置')
+  fireEvent.keyDown(search,{key:'ArrowUp'})
+  expect(search.getAttribute('aria-activedescendant')).toBe(options.at(-1)?.id)
+  fireEvent.keyDown(search,{key:'Escape',isComposing:true})
+  expect(document.activeElement).toBe(search)
+  fireEvent.keyDown(search,{key:'Tab'})
+  const close=screen.getByLabelText('关闭')
+  expect(document.activeElement).toBe(close)
+  fireEvent.click(close)
+  expect(document.activeElement).toBe(trigger)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('会话草稿分别保留计划和执行模式，重复使用面板命令仍能切换',async()=>{
+  const call=start()
+  type('仅规划')
+  fireEvent.click(screen.getByText('计划模式'))
+  fireEvent.click(await screen.findByText('昨日对话'))
+  await screen.findByText('旧消息',{selector:'p'})
+  expect(screen.getByLabelText('今天').hasAttribute('aria-current')).toBe(false)
+  expect(screen.getByText('执行模式').getAttribute('aria-pressed')).toBe('true')
+  for(let i=0;i<2;i++){
+    click('打开操作面板')
+    fireEvent.click(screen.getByText('切换为计划模式'))
+    expect(screen.getByText('计划模式').getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByText('执行模式'))
+  }
+  click('设置')
+  click('今天')
+  expect(input().value).toBe('仅规划')
+  fireEvent.click(screen.getByText('发送'))
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('conversation.send',expect.objectContaining({mode:'plan'})))
+})
+
+it('任务搜索与详情同步，从需处理任务定位正确审批且不自动授权',async()=>{
+  const call=start(method=>{
+    if(method==='run.list')return {runs:[
+      {id:'done',user_message:'归档',status:'completed'},
+      {id:'r',user_message:'保存文档',status:'running'}
+    ]}
+    if(method==='approval.list')return {approvals:[approval,{...approval,id:'second',run_id:'r',reason:'写入文档'}]}
+  })
+  click('我的任务')
+  await screen.findByRole('heading',{name:'归档'})
+  const field=screen.getByLabelText('搜索任务标题或编号')
+  fireEvent.change(field,{target:{value:'不存在的任务'}})
+  expect(screen.queryByText('返回会话')).toBeNull()
+  fireEvent.change(field,{target:{value:'文档'}})
+  fireEvent.click(await screen.findByText('前往审批'))
+  const approvalCard=(await screen.findByText('写入文档')).closest('article')
+  expect(document.activeElement).toBe(approvalCard)
+  expect(call.mock.calls.some(([method])=>method==='approval.approve')).toBe(false)
+})
+
+it('今天的定时任务打开对应卡片，弹层只关闭顶层且恢复原焦点',async()=>{
+  const now=new Date().toISOString()
+  start(method=>method==='automation.list'?{automations:[
+    {id:'a',title:'晨会',status:'active',next_run_at:now,schedule:{kind:'once',run_at:now}},
+    {id:'b',title:'周报',status:'active',next_run_at:now,schedule:{kind:'once',run_at:now}},
+  ]}:undefined)
+  fireEvent.click(await screen.findByText('周报'))
+  const title=await screen.findByRole('heading',{name:'周报'})
+  expect(document.activeElement).toBe(title.closest('article'))
+  const trigger=screen.getByText('新建定时任务')
+  trigger.focus()
+  fireEvent.click(trigger)
+  const first=screen.getByLabelText('用一句话填写')
+  expect(document.activeElement).toBe(first)
+  fireEvent.keyDown(first,{key:'Tab',shiftKey:true})
+  expect(document.activeElement).toBe(screen.getByText('取消',{selector:'.modal-actions button'}))
+  fireEvent.change(first,{target:{value:'明天下午3点整理会议材料'}})
+  fireEvent.click(screen.getByText('填入下方表单'))
+  fireEvent.click(screen.getByText('创建'))
+  expect(screen.getByRole('alertdialog')).toBeTruthy()
+  fireEvent.keyDown(window,{key:'Escape'})
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(screen.getByLabelText('标题')).toBeTruthy()
+  fireEvent.keyDown(window,{key:'Escape'})
+  expect(document.activeElement).toBe(trigger)
+})
+
+it('今天的单条提醒直达详情，重新点击侧栏回到收件箱',async()=>{
+  const item={id:'due',status:'scheduled',due_at:Date.now(),timezone:'UTC',message:'准备水杯'}
+  const desktop=vi.fn(async(method:string)=>{
+    if(method==='reminder.get')return item
+    if(method==='reminder.list')return {items:[item]}
+    if(method==='inbox.watch')return new Promise(()=>{})
+    return {items:[]}
+  })
+  vi.stubGlobal('koreNext',{desktop})
+  start()
+  fireEvent.click(await screen.findByText('准备水杯'))
+  await screen.findByText('提醒详情')
+  expect(desktop).toHaveBeenCalledWith('reminder.get',{id:'due'})
+  expect(await screen.findByText('修改')).toBeTruthy()
+  click('提醒与日程')
+  expect(await screen.findByText('暂无待处理提醒')).toBeTruthy()
+  expect(screen.queryByText('提醒详情')).toBeNull()
+})
+
+it('成果错误可重试，类型与文件名搜索联动，缺少网址时不提供下载',async()=>{
+  let offline=true
+  start(method=>{
+    if(method!=='artifact.list')return
+    if(offline)throw Error('offline')
+    return {artifacts:[
+      {id:'a',title:'月报',kind:'file',filename:'Report.PDF',size_bytes:2048},
+      {id:'b',title:'资料',kind:'url',source_url:null}
+    ]}
+  })
+  click('我的成果')
+  const retry=await screen.findByText('成果加载失败，重试')
+  expect(screen.queryByText('暂无交付物')).toBeNull()
+  offline=false
+  fireEvent.click(retry)
+  await screen.findByText('月报')
+  fireEvent.click(screen.getByText('链接'))
+  expect(screen.getByText('链接不可用')).toBeTruthy()
+  expect(screen.queryByText('下载文件')).toBeNull()
+  fireEvent.change(screen.getByLabelText('搜索成果、文件名或网址'),{target:{value:'pdf'}})
+  expect(screen.getByText('没有匹配的成果')).toBeTruthy()
+  fireEvent.click(screen.getByText('全部'))
+  expect(screen.getByText('2.0 KB')).toBeTruthy()
+  fireEvent.click(screen.getByText('链接'))
+  fireEvent.click(screen.getByText('清除筛选'))
+  expect(screen.getByText('月报')).toBeTruthy()
+})
+
+it('记忆搜索只查看当前分类和标签，切换标签清除关键词',async()=>{
+  start()
+  click('我的记忆')
+  const search=await screen.findByLabelText('搜索当前列表中的记忆')
+  fireEvent.change(search,{target:{value:'中文'}})
+  expect(screen.getByText('使用中文',{selector:'p'})).toBeTruthy()
+  fireEvent.change(search,{target:{value:'日文'}})
+  expect(screen.getByText('没有匹配的记忆')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button',{name:/归档 0/}))
+  expect((search as HTMLInputElement).value).toBe('')
+  expect(screen.getByText('没有归档记忆')).toBeTruthy()
+})
+
+it('设置页审核记忆绑定候选版本，错误的实验 JSON 不会发起模型调用',async()=>{
+  const call=start(method=>{
+    if(method==='memory.list')return {candidates:[{id:'m',title:'偏好',revision:3,status:'candidate'}]}
+    if(method==='extension.list')return {skill_candidates:[{name:'示例',id:'s',status:'approved'}]}
+  })
+  click('设置')
+  fireEvent.click(screen.getByText('扩展与知识'))
+  fireEvent.click(screen.getByText('知识审核与实验'))
+  const summary=await screen.findByText('偏好 · 待审核 · v3')
+  fireEvent.click(summary)
+  const review=summary.closest('details')!
+  for(const box of review.querySelectorAll('input[type=checkbox]'))fireEvent.click(box)
+  fireEvent.click(review.querySelector('button.primary')!)
+  await waitFor(()=>expect(call).toHaveBeenCalledWith('memory.approve',expect.objectContaining({memory_id:'m',revision:3})))
+  fireEvent.change(screen.getByLabelText('实验起点'),{target:{value:'candidate_id:s'}})
+  const suite=screen.getByLabelText('评测集 JSON')
+  fireEvent.change(suite,{target:{value:'{'}})
+  fireEvent.click(screen.getByText('运行对照实验'))
+  expect(screen.getByText(/不是有效的 JSON/)).toBeTruthy()
+  fireEvent.change(suite,{target:{value:'{}'}})
+  fireEvent.click(screen.getByText('运行对照实验'))
+  expect(screen.getByText(/非空的 cases/)).toBeTruthy()
+  expect(call.mock.calls.some(([method])=>method==='skill_rsi.start')).toBe(false)
+})
+
+it('任务技术详情区分主模型与辅助用量，展示预算、上下文和可筛选轨迹',async()=>{
+  const stamp='2026-12-25T10:00:00Z'
+  const usage={total_tokens:100,input_tokens:80,output_tokens:20,cached_input_tokens:null,model_calls:1}
+  const context={prepared_input_tokens:80,original_estimated_tokens:120,max_input_tokens:200,
+    context_window:300,breakdown:{system:20,messages:30,tool_results:20,tool_schemas:10},
+    compacted:true,compaction_stage:'history',dropped_messages:1,summary_updated:true}
+  start(method=>{
+    if(method==='run.list')return {runs:[{id:'r',user_message:'整理周报',status:'completed'}]}
+    if(method==='trace.get')return {
+      trace:{run_id:'r',status:'completed',started_at:stamp,completed_at:'2026-12-25T10:01:02Z'},
+      events:[
+        {event_id:'c',type:'context_prepared',event_time:stamp,step:1,context},
+        {event_id:'t',type:'tool_call',event_time:stamp,step:1,tool_call:{name:'write_file',id:'a'}},
+      ],
+      usage_summary:{main_agent:usage,memory_reflection:usage,provider_total:{total_tokens:200},
+        budget:{run_budget_status:'warning',run_budget_reason:'tokens',run_budget_chargeable_tokens:100,
+          run_budget_model_calls:1,run_budget_hard_tokens:120,run_budget_warning_tokens:90}}
+    }
+  })
+  click('我的任务')
+  fireEvent.click(await screen.findByText(/技术详情 · 用量/))
+  expect(screen.getByText('200 tokens')).toBeTruthy()
+  expect(screen.getByText(/提供商未返回缓存明细/)).toBeTruthy()
+  expect((screen.getByLabelText('运行 Token 预算占用') as HTMLProgressElement).value).toBe(100)
+  expect(screen.getByText('已压缩上下文')).toBeTruthy()
+  expect(screen.getByText(/耗时 1 分 2 秒/)).toBeTruthy()
+  fireEvent.click(screen.getByText('工具',{selector:'button'}))
+  expect(document.querySelectorAll('.run-raw-event')).toHaveLength(1)
+  fireEvent.click(screen.getByText('调用工具'))
+  expect(document.querySelector('.run-raw-event pre')?.textContent).toContain('write_file')
+  fireEvent.click(screen.getByText('审批',{selector:'.run-trace-filters button'}))
+  expect(screen.getByText('该筛选下没有事件。')).toBeTruthy()
+})
+
+it('定时任务按各自时区展示，常用周期直接显示星期和时间',async()=>{
+  const instant='2030-01-01T22:00:00Z'
+  start(method=>method==='automation.list'?{automations:[
+    {id:'1',title:'复盘',status:'active',next_run_at:instant,
+      schedule:{kind:'cron',cron_expr:'5 9 * * 1',timezone:'Asia/Shanghai'}},
+    {id:'2',title:'汇总',status:'active',next_run_at:instant,
+      schedule:{kind:'once',run_at:instant,timezone:'UTC'}},
+  ]}:undefined)
+  click('提醒与日程')
+  const weekly=(await screen.findByText('复盘')).closest('article')!
+  const once=screen.getByText('汇总').closest('article')!
+  expect(weekly.textContent).toContain('每周一 09:05')
+  expect(weekly.textContent).toContain(new Date(instant).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}))
+  expect(once.textContent).toContain(new Date(instant).toLocaleString('zh-CN',{timeZone:'UTC'}))
 })

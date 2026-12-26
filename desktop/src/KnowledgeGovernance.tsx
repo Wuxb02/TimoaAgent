@@ -4,6 +4,11 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { rpc } from './rpc'
 import SkillExperiment from './SkillExperiment'
 
+const statusNames: Record<string, string> = {
+  candidate: '待审核', ready: '待审核', active: '已生效', quarantined: '已隔离',
+  observing: '观察中', approved: '已审核', promoted: '已安装', superseded: '已替代',
+}
+
 const checkLabels = {
   relevance: '与当前项目或用户长期偏好相关',
   source: '来源可信，能回到原始任务或文件核对',
@@ -23,16 +28,18 @@ function Review({ item, kind, refresh }: { item: any; kind: 'wiki'|'memory'|'ski
   const approve = useMutation({
     mutationFn: () => rpc.call(kind === 'skill' ? 'skill_candidate.review' : `${kind}.approve`, {
       [kind === 'skill' ? 'candidate_id' : kind === 'wiki' ? 'entry_id' : 'memory_id']: item.id, checks,
+      ...(kind === 'memory' && {revision: item.revision}),
     }),
     onSuccess: refresh,
   })
   const quarantine = useMutation({
     mutationFn: () => rpc.call(kind === 'skill' ? 'skill_candidate.quarantine' : `${kind}.quarantine`, {
       [kind === 'skill' ? 'candidate_id' : kind === 'wiki' ? 'entry_id' : 'memory_id']: item.id, reason,
+      ...(kind === 'memory' && item.status === 'candidate' && {candidate_revision: item.revision}),
     }),
     onSuccess: refresh,
   })
-  return <details className="knowledge-review"><summary>{item.title} · {item.status} · v{item.version || item.revision || 1}</summary>
+  return <details className="knowledge-review"><summary>{item.title} · {statusNames[item.status] || item.status} · v{item.version || item.revision || 1}</summary>
     <p>{item.summary || item.description}</p>
     <small>来源：{item.source_type || (kind === 'skill' ? '成功任务' : '运行反思')} · {item.source_ref || item.example_run_ids?.join(', ') || '未标注'}<br/>适用范围：{item.applicability || '待审核'}</small>
     {item.source_verified === false && <p className="form-error">来源目前无法在本项目中核实，需先修订来源。</p>}
@@ -40,11 +47,11 @@ function Review({ item, kind, refresh }: { item: any; kind: 'wiki'|'memory'|'ski
     {Object.entries(item.risk_flags || {}).filter(([, value]) => value).map(([key]) => <p className="form-error" key={key}>自动检查提示：{key}</p>)}
     {item.status === 'candidate' || item.status === 'ready' ? <>
       <div className="knowledge-checks">{(Object.keys(checkLabels) as CheckKey[]).map(key => <label key={key}><input type="checkbox" checked={checks[key]} onChange={event => setChecks({ ...checks, [key]: event.target.checked })}/>{checkLabels[key]}</label>)}</div>
-      <button className="primary" disabled={!safe || item.source_verified === false || !Object.values(checks).every(Boolean) || approve.isPending} onClick={() => approve.mutate()}>{kind === 'skill' ? '确认初稿，进入评测' : '确认审核并启用'}</button>
+      <button className="primary" disabled={!safe || item.source_verified === false || !Object.values(checks).every(Boolean) || approve.isPending || quarantine.isPending} onClick={() => approve.mutate()}>{kind === 'skill' ? '确认初稿，进入评测' : '确认审核并启用'}</button>
     </> : null}
     {['candidate', 'observing', 'ready', 'active', 'approved', 'promoted'].includes(item.status) && <>
       <input value={reason} onChange={event => setReason(event.target.value)} placeholder="隔离原因" aria-label="隔离原因"/>
-      <button className="danger" disabled={!reason.trim() || quarantine.isPending} onClick={() => quarantine.mutate()}>隔离</button>
+      <button className="danger" disabled={!reason.trim() || quarantine.isPending || approve.isPending} onClick={() => quarantine.mutate()}>隔离</button>
     </>}
     {(approve.error || quarantine.error) && <p className="form-error">{String(approve.error || quarantine.error)}</p>}
   </details>
@@ -62,6 +69,9 @@ function SkillVersions({ skill, refresh }: { skill: any; refresh(): unknown }) {
     onSuccess: () => { void history.refetch(); refresh() },
   })
   return <details className="knowledge-review" onToggle={event => setOpen(event.currentTarget.open)}><summary>{skill.name} · 当前 v{skill.version || 1}</summary>
+    {open && history.isPending && <p role="status">正在读取版本记录…</p>}
+    {history.error && <button onClick={()=>history.refetch()}>版本读取失败，重试</button>}
+    {history.data?.length === 0 && <p>暂无版本记录</p>}
     {history.data?.map(version => <div key={version.version}><strong>v{version.version}</strong><small>{new Date(version.created_at).toLocaleString()}</small><pre>{version.instructions}</pre><button disabled={restore.isPending || version.version === skill.version} onClick={() => restore.mutate(version.version)}>恢复为新版本</button></div>)}
     {restore.error && <p className="form-error">{String(restore.error)}</p>}
   </details>
@@ -108,6 +118,7 @@ export default function KnowledgeGovernance({ skills, installedSkills, refreshSk
   return <div className="governance"><p className="field-note">候选内容只会在人工核对后进入运行上下文。自动检查只能提示明显风险，来源和事实仍需人工判断。</p>
     <div className="extension-columns">
     <section className="settings-section"><h2>项目 Wiki</h2>
+      {wiki.isPending&&<p role="status">正在读取项目知识…</p>}
       {wiki.isError&&<button onClick={()=>wiki.refetch()}>重新加载 Wiki</button>}
       {wiki.data?.length===0&&<p className="field-note">尚无项目知识。</p>}
       <details key={draft.supersedes_id} className="add-extension" open={!!draft.supersedes_id}><summary>{draft.supersedes_id?'修订项目知识':'新增 Wiki 候选'}</summary>
@@ -126,6 +137,7 @@ export default function KnowledgeGovernance({ skills, installedSkills, refreshSk
       {wiki.data?.map(item => <div key={item.id}><Review item={item} kind="wiki" refresh={refresh}/>{item.status === 'active' || item.status === 'quarantined' ? <button onClick={() => setDraft({ title: item.title, summary: item.summary, content: item.content, source_type: item.source_type, source_ref: item.source_ref, applicability: item.applicability, supersedes_id: item.id })}>修订为新版本</button> : null}</div>)}
     </section>
     <section className="settings-section"><h2>长期记忆</h2>
+      {memory.isPending&&<p role="status">正在读取记忆…</p>}
       {memory.isError&&<button onClick={()=>memory.refetch()}>重新加载记忆</button>}
       {memory.data&&![memory.data.active,memory.data.candidates,memory.data.quarantined].some(group=>group?.length)&&<p className="field-note">暂无可审核的记忆。</p>}
       <details key={memoryDraft.id} className="add-extension" open={!!memoryDraft.id}><summary>{memoryDraft.id?'修订长期记忆':'新增记忆候选'}</summary>
@@ -140,7 +152,7 @@ export default function KnowledgeGovernance({ skills, installedSkills, refreshSk
         {proposeMemory.error && <p className="form-error">{String(proposeMemory.error)}</p>}
       </div>
       </details>
-      {memory.data?.candidates?.map((item: any) => <Review item={item} kind="memory" refresh={refresh} key={item.id}/>)}
+      {memory.data?.candidates?.map((item: any) => <Review item={item} kind="memory" refresh={refresh} key={item.id+':'+item.revision}/>)}
       {[...(memory.data?.active || []), ...(memory.data?.quarantined || [])].map((item: any) => <div key={item.id}><Review item={item} kind="memory" refresh={refresh}/><button onClick={() => setMemoryDraft({ id: item.id, title: item.title, summary: item.summary, content: item.content, source_ref: 'user_revision', applicability: item.applicability || 'user' })}>修订为新版本</button></div>)}
     </section>
     <section className="settings-section"><h2>Skill 候选</h2>
@@ -153,6 +165,7 @@ export default function KnowledgeGovernance({ skills, installedSkills, refreshSk
     </section>
     </div>
     <section className="settings-section"><h2>任务 Spec</h2>
+      {tasks.isPending&&<p role="status">正在读取任务…</p>}
       {tasks.isError&&<button onClick={()=>tasks.refetch()}>重新加载任务</button>}
       {specs?.length===0&&<p className="field-note">暂无可修订的任务规格。</p>}
       {specs?.map(task => <TaskSpecEditor key={`${task.id}:${task.spec_revision}`} task={task} refresh={() => tasks.refetch()}/>)}

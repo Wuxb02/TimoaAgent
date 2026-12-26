@@ -89,8 +89,8 @@ export function DirectReminder({turn}:{turn:Turn}){
       {pending&&edit&&<>
         <label>提醒内容<textarea value={args.message} onChange={e=>setArgs({...args,message:e.target.value})}/></label>
         <label>时间（含偏移）<input value={args.run_at} onChange={e=>setArgs({...args,run_at:e.target.value})}/></label>
-        <button onClick={()=>decide.mutate('edit')}>更新并重新审批</button>
-        <button onClick={()=>setEdit(false)}>放弃修改</button>
+        <button disabled={!args.message?.trim()||!args.run_at?.trim()} onClick={()=>decide.mutate('edit')}>更新并重新审批</button>
+        <button onClick={()=>{setArgs(turn.args);setEdit(false)}}>放弃修改</button>
       </>}
       {pending&&!edit&&<>
         <button className="primary" onClick={()=>decide.mutate('once')}>{target?'允许发送一次':'仅本次允许'}</button>

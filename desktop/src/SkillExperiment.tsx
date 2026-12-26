@@ -153,7 +153,9 @@ export function Report({id, refresh, labels}: {id: string; refresh(): unknown; l
     },
   })
   const job = query.data
-  if (!job) return <p>{query.error ? String(query.error) : '读取实验记录中…'}</p>
+  if (!job) return query.error
+    ? <button onClick={()=>query.refetch()}>实验记录读取失败，重试</button>
+    : <p role="status">读取实验记录中…</p>
   return <div className="knowledge-review">
     <strong>{job.name} · {states[job.status]} · {job.completed_trials} 次试验</strong>
     <small>{job.automatic ? '自动触发' : '手动启动'} · {job.settings?.engine || 'fixture'}</small>
@@ -197,6 +199,7 @@ export default function SkillExperiment({candidates, installed, refresh, labels}
   const [target,setTarget] = useState('')
   const [engine,setEngine] = useState('runtime')
   const [suite,setSuite] = useState('')
+  const [suiteError,setSuiteError] = useState('')
   const [selected,setSelected] = useState('')
   const list = useQuery({
     queryKey:['skill-rsi'],
@@ -204,12 +207,26 @@ export default function SkillExperiment({candidates, installed, refresh, labels}
     refetchInterval: query => query.state.data?.some(x => x.status === 'running') ? 2500 : 10000,
   })
   const start = useMutation({
-    mutationFn: () => {
+    mutationFn: (data:Record<string,unknown>) => {
       const [field,value] = target.split(':')
-      return rpc.call<{id:string}>('skill_rsi.start',{[field]:value,suite:{...JSON.parse(suite),engine}})
+      return rpc.call<{id:string}>('skill_rsi.start',{[field]:value,suite:{...data,engine}})
     },
     onSuccess: data => { setSelected(data.id); void list.refetch() },
   })
+  const runExperiment=()=>{
+    let data
+    try{
+      data=JSON.parse(suite)
+    }catch{
+      setSuiteError('评测集不是有效的 JSON，请检查引号、逗号和括号。')
+      return
+    }
+    if(!Array.isArray(data?.cases)||!data.cases.length){
+      setSuiteError('评测集需要包含非空的 cases 数组，可参考示例。')
+      return
+    }
+    start.mutate(data)
+  }
   return <section className="rsi-panel">
     <h3>Skill 进化实验</h3>
     <p className="field-note">每轮只改一处指令，在开发集验证。定稿后，用未使用过的留出任务验收。小样本只作探索，发布前请核对逐题结果。</p>
@@ -224,11 +241,13 @@ export default function SkillExperiment({candidates, installed, refresh, labels}
         <option value="runtime">本地 Runtime · 独立工作区</option><option value="docker">断网 Docker · 需 koreagent:rsi 镜像</option><option value="fixture">内存模拟</option>
       </Select></label>
       <small>小样本示例用于试运行。发布要求至少 8 个留出任务、每题 2 次，并通过统计和成本检查。默认评估所有可重放修改组合。</small>
-      <label>评测集 JSON<textarea aria-label="评测集 JSON" value={suite} placeholder="粘贴脱敏的评测集 JSON，至少 2 个开发任务和 3 个留出任务" onChange={event => setSuite(event.target.value)}/></label>
+      <label>评测集 JSON<textarea aria-label="评测集 JSON" aria-invalid={!!suiteError} value={suite} placeholder="粘贴脱敏的评测集 JSON，至少 2 个开发任务和 3 个留出任务" onChange={event => {setSuite(event.target.value);setSuiteError('');start.reset()}}/></label>
+      {suiteError&&<p role="alert">{suiteError}</p>}
       <button disabled={!!suite} onClick={() => setSuite(example)}>填入文件与模拟 MCP 示例</button>
       <small>点击运行将向当前主模型发送 Skill、任务与模拟工具结果，可能产生费用。max_calls 限制逻辑调用次数，底层网络重试另计。</small>
-      <button className="primary" disabled={start.isPending || !target || !suite.trim() || list.data?.some(x => x.status === 'running')} onClick={() => start.mutate()}>运行对照实验</button>
-      {(start.error || list.error) && <p className="form-error">{String(start.error || list.error)}</p>}
+      <button className="primary" disabled={start.isPending || !target || !suite.trim() || list.data?.some(x => x.status === 'running')} onClick={runExperiment}>运行对照实验</button>
+      {start.error && <p role="alert">{String(start.error)}</p>}
+      {list.isError&&<button onClick={()=>list.refetch()}>实验历史加载失败，重试</button>}
       <label>历史实验<Select aria-label="历史实验" value={selected} onChange={e => setSelected(e.target.value)}>
         <option value="">查看实验记录</option>
         {list.data?.map(job => <option key={job.id} value={job.id}>{job.name} · {states[job.status]} · {job.id.slice(0,8)}</option>)}

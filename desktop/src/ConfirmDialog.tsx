@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
 type Confirmation = { title: string; message: string; confirmLabel: string; destructive?: boolean }
@@ -10,6 +10,39 @@ export function useConfirmAction() {
   const confirm = useContext(ConfirmContext)
   if (!confirm) throw new Error('ConfirmProvider is missing')
   return confirm
+}
+
+// 父页面轮询会重新生成关闭回调，只有弹层首次打开时才移动焦点。
+export function useFormDialog<T extends HTMLElement>(close:()=>void){
+  const dialog=useRef<T>(null)
+  const onClose=useRef(close)
+  useLayoutEffect(()=>{onClose.current=close},[close])
+  useLayoutEffect(()=>{
+    const trigger=document.activeElement as HTMLElement|null
+    const root=dialog.current!
+    root.querySelector<HTMLElement>('input,textarea')?.focus()
+    const key=(event:KeyboardEvent)=>{
+      if(event.defaultPrevented||event.isComposing||event.keyCode===229||document.querySelector('[role="alertdialog"]'))return
+      if(event.key==='Escape'){
+        event.preventDefault()
+        onClose.current()
+      }
+      if(event.key!=='Tab')return
+      const controls=root.querySelectorAll<HTMLElement>('input:enabled,textarea:enabled,button:enabled,select:enabled')
+      const first=controls[0],last=controls[controls.length-1]
+      if(!root.contains(document.activeElement)||document.activeElement===(event.shiftKey?first:last)){
+        event.preventDefault()
+        const destination=event.shiftKey?last:first
+        destination?.focus()
+      }
+    }
+    window.addEventListener('keydown',key)
+    return ()=>{
+      window.removeEventListener('keydown',key)
+      trigger?.focus({preventScroll:true})
+    }
+  },[])
+  return dialog
 }
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
@@ -42,6 +75,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     if (!pending) return
     cancelButton.current?.focus()
     const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape') {
         event.preventDefault()
         settle(false)

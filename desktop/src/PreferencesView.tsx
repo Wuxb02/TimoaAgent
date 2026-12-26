@@ -104,6 +104,7 @@ function PreferencesView() {
       <div hidden={section!=='模型与服务'}>
       {settings.isPending&&<p role="status">正在读取模型配置…</p>}
       {settings.isError&&<button onClick={()=>settings.refetch()}>模型加载失败，重试</button>}
+      {settings.isSuccess&&!current&&<p role="status">没有可配置的模型服务，请检查服务配置。<button onClick={()=>settings.refetch()}>重新读取</button></p>}
       {current&&<section className="settings-section model-panel">
         <div className="section-heading"><h2><Cpu size={18}/>主模型</h2>
           <span className="settings-badge">当前使用 · {settings.data.active_model||'未配置'}</span>
@@ -157,6 +158,7 @@ function PreferencesView() {
             </div>
           })}
         </details>
+        {(drafts[provider]||Object.keys(overrides).length>0)&&<p className="draft-note">有未保存的修改。保存将更新当前服务商和后台角色，离开设置会丢弃草稿。</p>}
         <div className="settings-save">
           <div role="status">
             {test.data && !test.data.error && <>
@@ -170,7 +172,7 @@ function PreferencesView() {
             {(test.error||save.error)&&<p className="form-error">{String(test.error||save.error)}</p>}
           </div>
           <button disabled={test.isPending} onClick={()=>{setManual(false);test.mutate()}}><RefreshCw size={14}/>{test.isPending?'测试中…':'测试连接'}</button>
-          <button className="primary" disabled={test.isPending} onClick={()=>save.mutate()}>{save.isPending?'保存中…':'保存并设为默认'}</button>
+          <button className="primary" disabled={test.isPending||!draft.model?.trim()} onClick={()=>save.mutate()}>{save.isPending?'保存中…':'保存并设为默认'}</button>
         </div>
         </fieldset>
       </section>}
@@ -208,6 +210,7 @@ function ExtensionManager({ data, refresh }: { data: any; refresh(): unknown }) 
   const install = useMutation({ mutationFn: () => rpc.call('skill.install', skill), onSuccess: () => { setSkill({ ...skill, name: '', description: '', instructions: '' }); refresh() } })
   const toggle = useMutation({ mutationFn: ({ item, enabled }: any) => rpc.call('skill.set_enabled', { name: item.name, scope: item.scope, enabled }), onSuccess: refresh })
   const deleteSkill = useMutation({ mutationFn: (item: any) => rpc.call('skill.delete', { name: item.name, scope: item.scope, enabled: item.enabled }), onSuccess: refresh })
+  const invalidEnv=mcp.env.split(/\r?\n/).some(line=>line.trim()&&!/^[^=\s][^=]*=/.test(line.trim()))
   const env=Object.fromEntries(mcp.env.split(/\r?\n/).flatMap(line=>{
     const separator=line.indexOf('=')
     const key=line.slice(0,separator).trim()
@@ -232,7 +235,7 @@ function ExtensionManager({ data, refresh }: { data: any; refresh(): unknown }) 
     <div className="extension-columns">
     <section className="settings-section"><h2>Skills <span className="settings-badge">{data?.skills?.length??'—'}</span></h2>
       {data?.skills?.length===0&&<p className="field-note">尚未安装 Skill，可在下方添加项目技能。</p>}
-      {data?.skills?.map((s: any) => <div className="extension-row" key={`${s.scope}:${s.name}`}><div><strong>{s.name}</strong><small>{s.description}</small></div><div className="row-actions"><button onClick={() => toggle.mutate({ item: s, enabled: !s.enabled })}>{s.enabled ? '停用' : '启用'}</button><button className="danger" aria-label={`删除 Skill ${s.name}`} onClick={() => {void confirmAction({title:`删除 Skill “${s.name}”？`,message:'这项 Skill 将从当前作用域移除，后续运行无法使用。',confirmLabel:'删除 Skill',destructive:true}).then(yes=>{if(yes)deleteSkill.mutate(s)})}}><Trash2 size={13}/></button></div></div>)}
+      {data?.skills?.map((s: any) => <div className="extension-row" key={`${s.scope}:${s.name}`}><div><strong>{s.name}</strong><small>{s.description}</small></div><div className="row-actions"><button disabled={toggle.isPending||deleteSkill.isPending} onClick={() => toggle.mutate({ item: s, enabled: !s.enabled })}>{s.enabled ? '停用' : '启用'}</button><button className="danger" disabled={toggle.isPending||deleteSkill.isPending} aria-label={`删除 Skill ${s.name}`} onClick={() => {void confirmAction({title:`删除 Skill “${s.name}”？`,message:'这项 Skill 将从当前作用域移除，后续运行无法使用。',confirmLabel:'删除 Skill',destructive:true}).then(yes=>{if(yes)deleteSkill.mutate(s)})}}><Trash2 size={13}/></button></div></div>)}
       <details className="add-extension"><summary>新建项目 Skill</summary>
       <div className="mini-form">
         <label>Skill 名称<input placeholder="Skill 名称" value={skill.name} onChange={e => setSkill({ ...skill, name: e.target.value })}/></label>
@@ -243,17 +246,19 @@ function ExtensionManager({ data, refresh }: { data: any; refresh(): unknown }) 
     </section>
     <section className="settings-section"><h2>MCP 服务 <span className="settings-badge">{data?.mcp?.servers?.length??0}</span></h2>
       {data&&!data.mcp?.servers?.length&&<p className="field-note">暂无 MCP 服务。添加后可为工具设置访问权限。</p>}
-      {data?.mcp?.servers?.map((s: any) => <div className="extension-row" key={s.name}><div><strong>{s.name}</strong><small>{s.command} {s.args?.join(' ')} · {s.sandbox_backend}</small>{s.error&&<small className="form-error">{s.error}</small>}<small>{s.tool_names?.length||0} 个工具 · 重启 {s.restart_count||0} 次</small></div><div className="row-actions"><Status value={s.state}/><button onClick={()=>toggleMcp.mutate({name:s.name,enabled:!s.enabled})}>{s.enabled?'停用':'启用'}</button><button className="danger" aria-label={`删除 MCP ${s.name}`} onClick={() => {void confirmAction({title:`删除 MCP Server “${s.name}”？`,message:'服务器配置将被删除，之后的运行无法调用它提供的工具。',confirmLabel:'删除 Server',destructive:true}).then(yes=>{if(yes)deleteMcp.mutate(s.name)})}}><Trash2 size={13}/></button></div></div>)}
+      {data?.mcp?.servers?.map((s: any) => <div className="extension-row" key={s.name}><div><strong>{s.name}</strong><small>{s.command} {s.args?.join(' ')} · {s.sandbox_backend}</small>{s.error&&<small className="form-error">{s.error}</small>}<small>{s.tool_names?.length||0} 个工具 · 重启 {s.restart_count||0} 次</small></div><div className="row-actions"><Status value={s.state}/><button disabled={toggleMcp.isPending||deleteMcp.isPending} onClick={()=>toggleMcp.mutate({name:s.name,enabled:!s.enabled})}>{s.enabled?'停用':'启用'}</button><button className="danger" disabled={toggleMcp.isPending||deleteMcp.isPending} aria-label={`删除 MCP ${s.name}`} onClick={() => {void confirmAction({title:`删除 MCP Server “${s.name}”？`,message:'服务器配置将被删除，之后的运行无法调用它提供的工具。',confirmLabel:'删除 Server',destructive:true}).then(yes=>{if(yes)deleteMcp.mutate(s.name)})}}><Trash2 size={13}/></button></div></div>)}
       <details className="add-extension"><summary>新建 MCP 服务</summary>
       <div className="mini-form">
         <label>服务名称<input placeholder="Server 名称" value={mcp.name} onChange={e => setMcp({ ...mcp, name: e.target.value })}/></label>
         <label>命令<input placeholder="命令" value={mcp.command} onChange={e => setMcp({ ...mcp, command: e.target.value })}/></label>
         <label>参数<input placeholder="参数（空格分隔）" value={mcp.args} onChange={e => setMcp({ ...mcp, args: e.target.value })}/></label>
         <label>工作目录<input placeholder="工作目录（可选）" value={mcp.cwd} onChange={e=>setMcp({...mcp,cwd:e.target.value})}/></label>
-        <label>环境变量<textarea placeholder="环境变量，每行 NAME=value" value={mcp.env} onChange={e=>setMcp({...mcp,env:e.target.value})}/></label><div className="mcp-options"><label>权限<Select value={mcp.permission} onChange={e => setMcp({ ...mcp, permission: e.target.value })}><option value="human_approval">每次审批</option><option value="allowed">允许</option><option value="forbidden">禁止</option></Select></label><label>文件系统<Select value={mcp.filesystem} onChange={e=>setMcp({...mcp,filesystem:e.target.value})}><option value="workspace">仅工作区</option><option value="readonly">只读</option><option value="host">主机</option></Select></label><label>网络<Select value={mcp.network} onChange={e=>setMcp({...mcp,network:e.target.value})}><option value="denied">禁止</option><option value="allowed_domains">仅允许域名</option><option value="allowed">允许</option></Select></label></div>
+        <label>环境变量<textarea placeholder="环境变量，每行 NAME=value" value={mcp.env} onChange={e=>setMcp({...mcp,env:e.target.value})}/></label>
+        {invalidEnv&&<p role="alert">环境变量每行填写一组 NAME=value，请检查缺少名称或等号的行。</p>}
+        <div className="mcp-options"><label>权限<Select value={mcp.permission} onChange={e => setMcp({ ...mcp, permission: e.target.value })}><option value="human_approval">每次审批</option><option value="allowed">允许</option><option value="forbidden">禁止</option></Select></label><label>文件系统<Select value={mcp.filesystem} onChange={e=>setMcp({...mcp,filesystem:e.target.value})}><option value="workspace">仅工作区</option><option value="readonly">只读</option><option value="host">主机</option></Select></label><label>网络<Select value={mcp.network} onChange={e=>setMcp({...mcp,network:e.target.value})}><option value="denied">禁止</option><option value="allowed_domains">仅允许域名</option><option value="allowed">允许</option></Select></label></div>
         <label>可读目录<textarea placeholder="可读目录（逗号或换行分隔）" value={mcp.readable_roots} onChange={e=>setMcp({...mcp,readable_roots:e.target.value})}/></label>
         <label>可写目录<textarea placeholder="可写目录（逗号或换行分隔）" value={mcp.writable_roots} onChange={e=>setMcp({...mcp,writable_roots:e.target.value})}/></label>
-        <label>允许域名<textarea placeholder="允许域名（逗号或换行分隔）" value={mcp.allowed_domains} onChange={e=>setMcp({...mcp,allowed_domains:e.target.value})}/></label><details className="json-preview"><summary>配置预览</summary><pre>{JSON.stringify({...mcpPayload,env:Object.fromEntries(Object.keys(env).map(key=>[key,'••••']))},null,2)}</pre></details><button className="primary" disabled={addMcp.isPending||!mcp.name||!mcp.command} onClick={() => addMcp.mutate()}>添加 MCP</button></div>
+        <label>允许域名<textarea placeholder="允许域名（逗号或换行分隔）" value={mcp.allowed_domains} onChange={e=>setMcp({...mcp,allowed_domains:e.target.value})}/></label><details className="json-preview"><summary>配置预览</summary><pre>{JSON.stringify({...mcpPayload,env:Object.fromEntries(Object.keys(env).map(key=>[key,'••••']))},null,2)}</pre></details><button className="primary" disabled={addMcp.isPending||invalidEnv||!mcp.name.trim()||!mcp.command.trim()} onClick={() => addMcp.mutate()}>添加 MCP</button></div>
       </details>
       {(addMcp.error||toggleMcp.error||deleteMcp.error)&&<p role="alert">{String(addMcp.error||toggleMcp.error||deleteMcp.error)}</p>}
     </section>
